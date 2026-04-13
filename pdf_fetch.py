@@ -105,9 +105,7 @@ def build_candidates(doi: str, publisher_url: str) -> list[Candidate]:
             f'https://arxiv.org/pdf/{aid}.pdf',
         ))
 
-    # EGUsphere preprints (10.5194/egusphere-YYYY-NNNN) and EGU final
-    # publications (10.5194/<journal>-...). Both serve PDFs at predictable
-    # paths under copernicus.org.
+    # EGUsphere preprints (10.5194/egusphere-YYYY-NNNN)
     m = re.match(r'10\.5194/egusphere-(\d+-\d+)$', doi)
     if m:
         slug = f'egusphere-{m.group(1)}'
@@ -115,6 +113,20 @@ def build_candidates(doi: str, publisher_url: str) -> list[Candidate]:
             'egusphere-preprint-pdf',
             f'https://egusphere.copernicus.org/preprints/{m.group(1).split("-")[0]}/{slug}/',
             f'https://egusphere.copernicus.org/preprints/{m.group(1).split("-")[0]}/{slug}/{slug}.pdf',
+        ))
+
+    # EGU final journal publications (10.5194/<journal>-<vol>-<page>-<year>)
+    # — ACP, ESD, GMD, BG, TC, CP, WCD, etc. URL pattern is
+    # <journal>.copernicus.org/articles/<vol>/<page>/<year>/<slug>.pdf
+    # where slug is the DOI suffix. Fully open access, no bot protection.
+    m = re.match(r'10\.5194/([a-z]+)-(\d+)-(\d+)-(\d+)$', doi)
+    if m:
+        journal, vol, page, year = m.group(1), m.group(2), m.group(3), m.group(4)
+        slug = f'{journal}-{vol}-{page}-{year}'
+        out.append(Candidate(
+            'copernicus-journal-pdf',
+            f'https://{journal}.copernicus.org/articles/{vol}/{page}/{year}/',
+            f'https://{journal}.copernicus.org/articles/{vol}/{page}/{year}/{slug}.pdf',
         ))
 
     # Research Square preprints
@@ -214,7 +226,9 @@ class PdfFetcher:
             self._ctx = None
 
     def try_candidate(self, c: Candidate, landing_wait_ms: int = 3000,
-                      timeout_ms: int = 30000) -> Optional[bytes]:
+                      timeout_ms: int = 90000) -> Optional[bytes]:
+        # 90 s is plenty for typical paper PDFs and survives the
+        # occasional ~20 MB Copernicus journal article on a slow link.
         """Try a single candidate. Returns PDF bytes on success, else None."""
         self._ensure()
         page = self._ctx.new_page()
