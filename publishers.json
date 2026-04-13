@@ -38,24 +38,37 @@
     {
       "name": "nature",
       "host_contains": "nature.com",
-      "url_pattern": "nature\\.com/articles/([^/?#]+)",
+      "url_pattern": "nature\\.com/articles/([a-zA-Z]+\\d+(?:[a-zA-Z\\-0-9]*\\d)?)",
       "doi_template": "10.1038/{1}",
-      "status": "provisional",
-      "last_verified": null,
-      "sample_url": null,
-      "sample_doi": null,
-      "notes": "Pattern from general knowledge; not yet validated against a real alert URL."
+      "status": "validated",
+      "last_verified": "2026-04-13",
+      "sample_url": "https://www.nature.com/articles/s43247-026-03484-1",
+      "sample_doi": "10.1038/s43247-026-03484-1",
+      "notes": "Nature article IDs are alphanumeric+hyphen only (e.g. s43247-026-03484-1, nature03284, nclimate3055). Excluding _ and . prevents matching trailing junk like _reference.pdf."
     },
     {
       "name": "arxiv-abs",
       "host_contains": "arxiv.org",
       "url_pattern": "arxiv\\.org/abs/(\\d{4}\\.\\d{4,5})",
       "doi_template": "10.48550/arXiv.{1}",
+      "verify_skip": true,
       "status": "validated",
       "last_verified": "2026-04-12",
       "sample_url": "https://arxiv.org/abs/2202.11214",
       "sample_doi": "10.48550/arXiv.2202.11214",
-      "notes": "arXiv assigns a CrossRef DOI under prefix 10.48550. Modern arxiv IDs are YYMM.NNNNN; older ones use category prefix and are not handled here."
+      "notes": "arXiv DOIs are bijective with arxiv IDs (10.48550/arXiv.<id>). Skip CrossRef verify because brand-new arXiv papers may not yet be ingested by CrossRef (lag of hours to days)."
+    },
+    {
+      "name": "arxiv-pdf",
+      "host_contains": "arxiv.org",
+      "url_pattern": "arxiv\\.org/pdf/(\\d{4}\\.\\d{4,5})",
+      "doi_template": "10.48550/arXiv.{1}",
+      "verify_skip": true,
+      "status": "validated",
+      "last_verified": "2026-04-13",
+      "sample_url": "https://arxiv.org/pdf/2604.06398",
+      "sample_doi": "10.48550/arXiv.2604.06398",
+      "notes": "Scholar sometimes links to arXiv via /pdf/<id> instead of /abs/<id>. Same DOI mapping. verify_skip for the same reason as arxiv-abs."
     },
     {
       "name": "copernicus-journal",

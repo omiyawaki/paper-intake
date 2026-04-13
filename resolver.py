@@ -151,8 +151,12 @@ def load_publishers() -> list[dict]:
     return _PUBLISHERS_CACHE
 
 
-def doi_from_url(url: str) -> tuple[Optional[str], Optional[str]]:
-    """Return (doi, entry_name) or (None, None) if no pattern matches."""
+def doi_from_url(url: str) -> tuple[Optional[str], Optional[str], bool]:
+    """Return (doi, entry_name, verify_skip) or (None, None, False)
+    if no pattern matches. verify_skip is True for entries that explicitly
+    opt out of CrossRef round-trip verification (e.g., arXiv, where the URL
+    -> DOI mapping is bijective and brand-new papers may not yet be ingested
+    by CrossRef)."""
     host = urllib.parse.urlparse(url).netloc.lower()
     for entry in load_publishers():
         if entry.get('status') == 'broken':
@@ -168,8 +172,8 @@ def doi_from_url(url: str) -> tuple[Optional[str], Optional[str]]:
             doi = entry['doi_template'].format(*groups)
         except (IndexError, KeyError):
             continue
-        return doi, entry['name']
-    return None, None
+        return doi, entry['name'], bool(entry.get('verify_skip', False))
+    return None, None, False
 
 
 # ---------- CrossRef ----------
@@ -286,7 +290,7 @@ def normalize_identifier(s: str) -> Optional[str]:
         return m.group(1)
     # publisher landing page → try the publishers.json patterns
     if s.startswith('http'):
-        doi, _ = doi_from_url(s)
+        doi, _, _ = doi_from_url(s)
         if doi:
             return doi
     return None
@@ -320,14 +324,20 @@ class Resolution:
 
 
 def resolve_doi(paper: Paper, verify: bool = True) -> Resolution:
-    doi, entry = doi_from_url(paper.publisher_url)
+    doi, entry, verify_skip = doi_from_url(paper.publisher_url)
     if doi:
         res = Resolution(doi, f'url:{entry}')
-        if verify:
+        if verify and not verify_skip:
             ok, cr_title = verify_doi(doi, paper.title)
             res.verified, res.crossref_title = ok, cr_title
             if not ok:
                 res.reason = f'crossref title mismatch: "{cr_title[:80]}"'
+        else:
+            # Entry opted out of verification (e.g. arXiv where the
+            # URL→DOI mapping is bijective and CrossRef may not yet have
+            # ingested the paper).
+            res.verified = True
+            res.reason = 'verify_skip per publishers.json'
         return res
     # No URL pattern matched → breadcrumb, do not fall through to CrossRef.
     # CrossRef fallback is only used when explicitly requested (see

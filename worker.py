@@ -64,7 +64,7 @@ def _osa(script: str) -> str:
 
 
 def mail_get_source(message_id: str) -> str:
-    """Get RFC 822 source of a Mail.app message by its id."""
+    """Get RFC 822 source of a Mail.app message by its (volatile) local id."""
     script = f'''
     tell application "Mail"
         set m to first message of mailbox "{INBOX}" of account "{ICLOUD_ACCOUNT}" whose id is {message_id}
@@ -74,23 +74,48 @@ def mail_get_source(message_id: str) -> str:
     return _osa(script)
 
 
-def mail_scan_alerts() -> list[str]:
-    """Return Mail.app message ids for all Scholar alerts in iCloud INBOX."""
+def mail_scan_alerts() -> list[tuple[str, str]]:
+    """Return (volatile-local-id, RFC822-message-id) for each Scholar alert
+    in the iCloud INBOX. Use the local id for fast access during processing
+    (it's an integer, the AppleScript `whose id is` filter is fast). Use the
+    RFC 822 message-id for delete-later operations because the local id can
+    shift mid-scan when Mail syncs with iCloud.
+    """
     script = f'''
     tell application "Mail"
         set msgs to (messages of mailbox "{INBOX}" of account "{ICLOUD_ACCOUNT}" whose sender contains "scholaralerts")
         set out to ""
         repeat with m in msgs
-            set out to out & (id of m as string) & linefeed
+            set out to out & (id of m as string) & "<<|>>" & (message id of m) & linefeed
         end repeat
         return out
     end tell
     '''
     out = _osa(script)
-    return [line for line in out.splitlines() if line.strip()]
+    pairs = []
+    for line in out.splitlines():
+        if '<<|>>' in line:
+            local, msgid = line.split('<<|>>', 1)
+            pairs.append((local.strip(), msgid.strip()))
+    return pairs
+
+
+def mail_move_to_trash_by_message_id(rfc_message_id: str):
+    """Move by the immutable RFC 822 Message-Id header (not the volatile
+    local id which can shift during sync).
+    """
+    esc = rfc_message_id.replace('\\', '\\\\').replace('"', '\\"')
+    script = f'''
+    tell application "Mail"
+        set m to first message of mailbox "{INBOX}" of account "{ICLOUD_ACCOUNT}" whose message id is "{esc}"
+        move m to mailbox "{TRASH}" of account "{ICLOUD_ACCOUNT}"
+    end tell
+    '''
+    _osa(script)
 
 
 def mail_move_to_trash(message_id: str):
+    """Legacy: move by volatile local id. Prefer mail_move_to_trash_by_message_id."""
     script = f'''
     tell application "Mail"
         set m to first message of mailbox "{INBOX}" of account "{ICLOUD_ACCOUNT}" whose id is {message_id}
@@ -169,7 +194,9 @@ def bookends_quick_add(doi: str, title: str) -> tuple[Optional[str], bool]:
     returns an empty string, sometimes returns a reference to an unrelated
     publication. Strategy:
       1. Check if DOI already exists (find by title + DOI match).
-      2. Call quick add.
+      2. Call quick add — for arXiv DOIs, pass the bare arXiv ID so
+         Bookends queries arXiv's API directly (rather than waiting for
+         CrossRef to ingest brand-new papers).
       3. Look up DOI again. If found now and not before → newly added.
                             If found before and after → duplicate.
                             If not found at all → genuine error.
@@ -177,7 +204,12 @@ def bookends_quick_add(doi: str, title: str) -> tuple[Optional[str], bool]:
     pre_id = bookends_find_by_title_and_doi(title, doi)
     if pre_id is not None:
         return pre_id, False  # already there, no need to call quick_add
-    script = f'tell application "Bookends" to quick add {{"{doi}"}}'
+    # Special case: arXiv DOIs are 10.48550/arXiv.<id>. Bookends can look
+    # these up via CrossRef, but brand-new arxiv papers may not yet be in
+    # CrossRef. Passing 'arXiv:<id>' makes Bookends use arxiv's API instead.
+    m = re.match(r'10\.48550/arXiv\.(.+)$', doi, re.IGNORECASE)
+    add_token = f'arXiv:{m.group(1)}' if m else doi
+    script = f'tell application "Bookends" to quick add {{"{add_token}"}}'
     _osa(script)  # ignore output; it's unreliable
     post_id = bookends_find_by_title_and_doi(title, doi)
     if post_id is None:
@@ -847,24 +879,42 @@ def run_message_id(message_id: str, dry_run: bool):
 
 
 def run_scan(dry_run: bool):
-    ids = mail_scan_alerts()
-    log(f'SCAN: {len(ids)} Scholar alert messages in inbox')
+    pairs = mail_scan_alerts()  # [(local_id, rfc_message_id), ...]
+    log(f'SCAN: {len(pairs)} Scholar alert messages in inbox')
     added_dois: set[str] = set()
     outcomes = []
     fetcher = None if dry_run else PdfFetcher()
     try:
-        for mid in ids:
-            source = mail_get_source(mid)
+        for local_id, rfc_msg_id in pairs:
+            try:
+                source = mail_get_source(local_id)
+            except RuntimeError as e:
+                # Local id may have shifted since scan; try by RFC message id
+                log(f'WARN: local id {local_id} stale, trying RFC message id')
+                try:
+                    source = _osa(
+                        f'tell application "Mail" to source of '
+                        f'(first message of mailbox "{INBOX}" of account '
+                        f'"{ICLOUD_ACCOUNT}" whose message id is '
+                        f'"{rfc_msg_id.replace(chr(34), chr(92)+chr(34))}")'
+                    )
+                except RuntimeError as e2:
+                    log(f'SKIP: cannot fetch source for {rfc_msg_id}: {e2}')
+                    continue
             with tempfile.NamedTemporaryFile('w', suffix='.eml', delete=False) as f:
                 f.write(source)
                 tmp_path = f.name
             try:
                 outcome = process_eml(tmp_path, added_dois, dry_run, fetcher)
-                outcome.message_id = mid
+                outcome.message_id = rfc_msg_id
                 outcomes.append(outcome)
                 if outcome.all_clean and not dry_run:
-                    mail_move_to_trash(mid)
-                    log(f'EMAIL DELETED: message id {mid}')
+                    try:
+                        mail_move_to_trash_by_message_id(rfc_msg_id)
+                        log(f'EMAIL DELETED: msg-id {rfc_msg_id}')
+                    except RuntimeError as e:
+                        log(f'WARN: delete by RFC id failed for '
+                            f'{rfc_msg_id}: {e}; leaving in inbox')
                 elif not outcome.all_clean:
                     _write_failure(outcome)
             finally:
