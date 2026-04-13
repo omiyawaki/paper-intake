@@ -164,12 +164,23 @@ def _move_uid_set(conn: imaplib.IMAP4_SSL, uid_set: bytes) -> bool:
     Tries IMAP MOVE (RFC 6851) first. Falls back to COPY + STORE \\Deleted
     + EXPUNGE for servers that don't advertise MOVE. iCloud is in the
     fallback bucket as of late 2025.
+
+    Mailbox names with spaces (like 'Deleted Messages') MUST be wire-quoted
+    or the server returns BAD Parse Error. Python's imaplib doesn't do
+    this automatically.
     """
-    typ, _ = conn.uid('MOVE', uid_set, TRASH_FOLDER)
-    if typ == 'OK':
-        return True
+    quoted_folder = f'"{TRASH_FOLDER}"'
+    try:
+        typ, _ = conn.uid('MOVE', uid_set, quoted_folder)
+        if typ == 'OK':
+            return True
+    except imaplib.IMAP4.error:
+        pass  # MOVE not supported; fall through
     # Fallback path
-    typ, _ = conn.uid('COPY', uid_set, TRASH_FOLDER)
+    try:
+        typ, _ = conn.uid('COPY', uid_set, quoted_folder)
+    except imaplib.IMAP4.error:
+        return False
     if typ != 'OK':
         return False
     typ, _ = conn.uid('STORE', uid_set, '+FLAGS', r'(\Deleted)')
@@ -177,7 +188,11 @@ def _move_uid_set(conn: imaplib.IMAP4_SSL, uid_set: bytes) -> bool:
         return False
     # UID EXPUNGE only removes the specific UIDs, not all flagged-deleted
     # messages. Requires UIDPLUS (iCloud has it).
-    typ, _ = conn.uid('EXPUNGE', uid_set)
+    try:
+        typ, _ = conn.uid('EXPUNGE', uid_set)
+    except imaplib.IMAP4.error:
+        # Server may not support UID EXPUNGE; fall back to plain EXPUNGE
+        typ, _ = conn.expunge()
     return typ == 'OK'
 
 

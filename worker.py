@@ -119,34 +119,101 @@ def bookends_find_by_title_and_doi(title: str, doi: str) -> Optional[str]:
     return None
 
 
+def bookends_find_by_title_only(title: str) -> list[str]:
+    """Return all pub ids whose title matches the prefix of `title`.
+    Used as a fallback when find-by-title-AND-doi misses because Bookends
+    didn't populate the doi field on add (notably arxiv imports, which
+    end up with the URL field set and the doi field blank)."""
+    words = re.findall(r'[A-Za-z0-9]+', title)
+    if not words:
+        return []
+    pattern = r'[^A-Za-z0-9]+'.join(words[:6])
+    pat_esc = pattern.replace('\\', '\\\\').replace('"', '\\"').replace("'", "\\'")
+    script = f'''
+    tell application "Bookends"
+        tell front library window
+            set out to ""
+            try
+                set pubs to sql search "title REGEX '(?i){pat_esc}'"
+                repeat with p in pubs
+                    set out to out & ((id of p) as string) & linefeed
+                end repeat
+            end try
+            return out
+        end tell
+    end tell
+    '''
+    return [line.strip() for line in _osa(script).splitlines() if line.strip()]
+
+
+def bookends_set_doi(pub_id: str, doi: str):
+    esc = doi.replace('\\', '\\\\').replace('"', '\\"')
+    script = f'''
+    tell application "Bookends"
+        tell front library window
+            set p to (first publication item whose id is {pub_id})
+            set doi of p to "{esc}"
+        end tell
+    end tell
+    '''
+    _osa(script)
+
+
+def bookends_get_url(pub_id: str) -> str:
+    script = (f'tell application "Bookends" to tell front library window '
+              f'to URL of (first publication item whose id is {pub_id})')
+    return _osa(script).strip()
+
+
 def bookends_quick_add(doi: str, title: str) -> tuple[Optional[str], bool]:
     """Add by DOI. Return (pub_id, was_newly_added).
 
-    Bookends' quick add behavior is unreliable for duplicates: it sometimes
-    returns an empty string, sometimes returns a reference to an unrelated
-    publication. Strategy:
-      1. Check if DOI already exists (find by title + DOI match).
-      2. Call quick add — for arXiv DOIs, pass the bare arXiv ID so
-         Bookends queries arXiv's API directly (rather than waiting for
-         CrossRef to ingest brand-new papers).
-      3. Look up DOI again. If found now and not before → newly added.
-                            If found before and after → duplicate.
-                            If not found at all → genuine error.
+    Bookends' quick add behavior is unreliable in two ways:
+      - For duplicates it sometimes returns empty, sometimes returns a
+        reference to an unrelated publication. Workaround: do our own
+        find-by-title-and-doi before and after the call.
+      - For arxiv adds (where we pass `arXiv:<id>`), Bookends populates
+        the `url` field with the arxiv URL but leaves the `doi` field
+        empty. Workaround: after add, find the new entry by title only,
+        match by arxiv-id-in-url, and set the doi field ourselves.
     """
     pre_id = bookends_find_by_title_and_doi(title, doi)
     if pre_id is not None:
-        return pre_id, False  # already there, no need to call quick_add
-    # Special case: arXiv DOIs are 10.48550/arXiv.<id>. Bookends can look
-    # these up via CrossRef, but brand-new arxiv papers may not yet be in
-    # CrossRef. Passing 'arXiv:<id>' makes Bookends use arxiv's API instead.
-    m = re.match(r'10\.48550/arXiv\.(.+)$', doi, re.IGNORECASE)
-    add_token = f'arXiv:{m.group(1)}' if m else doi
+        return pre_id, False
+
+    # arXiv DOIs go through Bookends' arxiv path, which is more reliable
+    # than waiting for CrossRef to ingest a brand-new paper.
+    arxiv_match = re.match(r'10\.48550/arXiv\.(.+)$', doi, re.IGNORECASE)
+    add_token = f'arXiv:{arxiv_match.group(1)}' if arxiv_match else doi
     script = f'tell application "Bookends" to quick add {{"{add_token}"}}'
-    _osa(script)  # ignore output; it's unreliable
+    _osa(script)
+
+    # Standard post-add lookup
     post_id = bookends_find_by_title_and_doi(title, doi)
-    if post_id is None:
-        return None, False  # quick_add did nothing useful
-    return post_id, True
+    if post_id is not None:
+        return post_id, True
+
+    # arxiv fallback: Bookends often leaves doi empty. Find by title alone,
+    # match the new entry by arxiv id in the URL field, then set doi.
+    if arxiv_match:
+        arxiv_id = arxiv_match.group(1)
+        for cid in bookends_find_by_title_only(title):
+            try:
+                url = bookends_get_url(cid)
+            except Exception:
+                continue
+            if arxiv_id in url:
+                # Only set the doi if it's currently empty (don't overwrite
+                # a different doi the entry might already carry).
+                try:
+                    existing = bookends_get_doi(cid)
+                except Exception:
+                    existing = ''
+                if not existing:
+                    bookends_set_doi(cid, doi)
+                return cid, True
+
+    return None, False
 
 
 def bookends_get_pages(pub_id: str) -> str:

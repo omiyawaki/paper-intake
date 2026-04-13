@@ -75,6 +75,11 @@ def parse_alert(eml_path: str) -> list[Paper]:
 
 
 def _clean(s: str) -> str:
+    """Normalize whitespace, NBSP, and HTML entities (e.g. &#39; → ')
+    in extracted text. Without entity decoding, downstream title-based
+    Bookends searches miss because Bookends stores the decoded form."""
+    import html
+    s = html.unescape(s)
     return re.sub(r'\s+', ' ', s.replace('\u00a0', ' ')).strip()
 
 
