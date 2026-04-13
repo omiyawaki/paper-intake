@@ -6,8 +6,8 @@ Automates getting academic papers into Bookends from multiple sources, with an L
 
 | Trigger | Mechanism |
 |---|---|
-| Google Scholar email alerts | Mail.app rule fires `worker.py --message-id <id>` per alert |
-| NetNewsWire RSS feeds | launchd polls NNW's local SQLite, runs items through filter |
+| Google Scholar email alerts | launchd ticks every 5 min, polls iCloud INBOX directly via IMAP (no Mail.app dependency); routes new alerts through the worker |
+| Journal RSS feeds | launchd same tick, polls per-feed-cadence with conditional GET; runs items through 3-LLM relevance filter before the worker |
 | Manual / Claude Code | `worker.py --add <DOI \| arXiv ID \| URL>`, or via the `add-paper` skill |
 
 All three converge on the same `_process_paper` pipeline: classify → dedup (against bibmatch index) → quick-add to Bookends → strip noise (abstract, bogus pages) → fetch PDF → supersession check → bibmatch sync → inventory regen.

@@ -363,8 +363,23 @@ def _acquire_lock():
     return f
 
 
+def _scan_scholar_alerts_imap(dry_run: bool):
+    """Run the Scholar-alert IMAP scan as part of the tick."""
+    try:
+        # worker.run_scan() is the canonical implementation.
+        from worker import run_scan as _scholar_scan
+    except Exception as e:
+        _log(f'WARN: cannot import worker.run_scan: {e}')
+        return
+    try:
+        _scholar_scan(dry_run=dry_run)
+    except Exception as e:
+        _log(f'WARN: Scholar IMAP scan raised: {e}')
+
+
 def run_tick(dry_run: bool, force: bool = False, backend: str = 'consensus',
-             max_feeds: Optional[int] = None):
+             max_feeds: Optional[int] = None,
+             scan_mail: bool = True):
     lock = _acquire_lock() if not dry_run else True
     if not lock:
         _log('TICK: another tick is already running; exiting')
@@ -398,7 +413,13 @@ def run_tick(dry_run: bool, force: bool = False, backend: str = 'consensus',
                     grand[k] += res[k]
             if not dry_run:
                 save_state(state)
-        _log(f'TICK COMPLETE: {grand}')
+        _log(f'TICK COMPLETE (RSS): {grand}')
+
+        # Same-tick: scan the iCloud INBOX via IMAP for Scholar alerts.
+        # Symmetric with RSS — both intake sources run on every tick.
+        if scan_mail:
+            _scan_scholar_alerts_imap(dry_run=dry_run)
+
         print(f'\nTotals: {grand}')
     finally:
         if not dry_run and lock and lock is not True:
@@ -466,6 +487,9 @@ def main():
                          'Higher values drain the initial backlog faster '
                          'but extend tick duration. Lower values keep '
                          'individual ticks short.')
+    ap.add_argument('--no-mail', action='store_true',
+                    help='skip the Scholar-alert IMAP scan this tick '
+                         '(useful when only debugging RSS).')
     args = ap.parse_args()
 
     if args.bootstrap:
@@ -476,7 +500,8 @@ def main():
         cmd_learn_cadence(args)
     elif args.tick:
         run_tick(dry_run=args.dry_run, force=args.force,
-                 backend=args.backend, max_feeds=args.max_feeds)
+                 backend=args.backend, max_feeds=args.max_feeds,
+                 scan_mail=not args.no_mail)
 
 
 if __name__ == '__main__':

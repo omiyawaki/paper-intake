@@ -72,49 +72,38 @@ python3 ~/Documents/Work/tools/paper_intake/build_interests.py --bootstrap 3
 ## Dependencies
 
 ```bash
-pip3 install playwright
+pip3 install playwright feedparser
 /usr/bin/python3 -m playwright install chromium
-
-~/Library/Application Scripts/com.apple.mail/
-  scholar_alerts_handler.applescript   source (for editing)
-  scholar_alerts_handler.scpt          compiled (Mail loads this)
 ```
 
-## One-time Mail rule setup
+## Scholar alerts: IMAP setup (one-time)
 
-The AppleScript handler is already installed. You need to create the Mail rule once via the GUI — this is the only piece that cannot be automated.
+Scholar alert intake polls iCloud directly via IMAP. Mail.app does not need to be open or even installed.
 
-1. Open Mail.app → **Mail > Settings > Rules**.
-2. Click **Add Rule**.
-3. Fill in:
-   - **Description**: `Google Scholar Alerts`
-   - **If any of the following conditions are met**:
-     - `From` `contains` `scholaralerts-noreply@google.com`
-   - **Perform the following actions**:
-     - `Run AppleScript` → select `scholar_alerts_handler.scpt`
-4. Click **OK**. If Mail asks whether to apply the rule to existing messages, say **Don't Apply** (use `worker.py --scan` for backfill instead).
+1. Generate an app-specific password at <https://appleid.apple.com/account/manage> → Sign-In and Security → App-Specific Passwords. Label it `paper_intake`.
+2. Store it in the macOS Keychain:
+   ```bash
+   security add-generic-password -s "paper_intake.imap" \
+       -a "omiyawaki@icloud.com" -w "XXXX-XXXX-XXXX-XXXX" -U
+   ```
+3. Verify auth:
+   ```bash
+   python3 ~/Documents/Work/tools/paper_intake/mail_imap.py --test-auth
+   ```
 
-The rule fires on every new Scholar alert that arrives thereafter.
+The launchd polling job runs `worker.py --scan` (via `custom_poller.py --tick`) every 5 minutes — same cadence as RSS. Scholar alerts arriving in iCloud are pulled, classified, and the Bookends pipeline runs. Successful messages are moved to the iCloud Deleted Messages folder; failures stay in INBOX for re-attempt on the next tick.
 
 ## Day-to-day use
 
-### Let the rule run automatically
+### The poller runs automatically
 
-As long as Mail.app is running and checking IMAP, new Scholar alerts are processed reactively — no action needed. Watch `worker.log` to see what happened.
+The launchd job ticks every 5 minutes and handles both RSS and Scholar alerts. Watch `worker.log` and `nnw_reader.log` (or `custom_poller.log`) for activity.
 
-### Backfill (manual catch-up)
-
-If Mail was closed when alerts arrived, or you just enabled the rule:
+### Manual catch-up of Scholar alerts
 ```bash
 python3 ~/Documents/Work/tools/paper_intake/worker.py --scan
 ```
-Add `--dry-run` first if you want to preview.
-
-### Process a single message by id
-
-```bash
-python3 ~/Documents/Work/tools/paper_intake/worker.py --message-id 18705
-```
+Add `--dry-run` to preview.
 
 ### Add one paper directly by DOI / arXiv ID / URL
 

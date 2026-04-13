@@ -2,7 +2,6 @@
 
 Modes:
     worker.py --eml <path>            # process a single .eml fixture (no Mail interaction)
-    worker.py --message-id <id>       # process one Mail.app message by id, delete on success
     worker.py --scan                  # scan iCloud INBOX for all Scholar alerts, process each
     worker.py --dry-run               # do not modify Bookends or delete email; log only
 
@@ -38,11 +37,6 @@ TOOL_DIR = os.path.dirname(os.path.abspath(__file__))
 LOG_PATH = os.path.join(TOOL_DIR, 'worker.log')
 FAILURES_PATH = os.path.join(TOOL_DIR, 'failures.log')
 
-ICLOUD_ACCOUNT = 'iCloud'
-INBOX = 'INBOX'
-TRASH = 'Deleted Messages'
-
-
 # ---------- logging ----------
 
 def log(msg: str, path: str = LOG_PATH):
@@ -53,7 +47,7 @@ def log(msg: str, path: str = LOG_PATH):
         f.write(line)
 
 
-# ---------- AppleScript helpers ----------
+# ---------- AppleScript helpers (Bookends only — Mail intake is via IMAP) ----
 
 def _osa(script: str) -> str:
     r = subprocess.run(['osascript', '-e', script],
@@ -61,68 +55,6 @@ def _osa(script: str) -> str:
     if r.returncode != 0:
         raise RuntimeError(f'osascript failed: {r.stderr.strip()}\n{script}')
     return r.stdout.rstrip('\n')
-
-
-def mail_get_source(message_id: str) -> str:
-    """Get RFC 822 source of a Mail.app message by its (volatile) local id."""
-    script = f'''
-    tell application "Mail"
-        set m to first message of mailbox "{INBOX}" of account "{ICLOUD_ACCOUNT}" whose id is {message_id}
-        return source of m
-    end tell
-    '''
-    return _osa(script)
-
-
-def mail_scan_alerts() -> list[tuple[str, str]]:
-    """Return (volatile-local-id, RFC822-message-id) for each Scholar alert
-    in the iCloud INBOX. Use the local id for fast access during processing
-    (it's an integer, the AppleScript `whose id is` filter is fast). Use the
-    RFC 822 message-id for delete-later operations because the local id can
-    shift mid-scan when Mail syncs with iCloud.
-    """
-    script = f'''
-    tell application "Mail"
-        set msgs to (messages of mailbox "{INBOX}" of account "{ICLOUD_ACCOUNT}" whose sender contains "scholaralerts")
-        set out to ""
-        repeat with m in msgs
-            set out to out & (id of m as string) & "<<|>>" & (message id of m) & linefeed
-        end repeat
-        return out
-    end tell
-    '''
-    out = _osa(script)
-    pairs = []
-    for line in out.splitlines():
-        if '<<|>>' in line:
-            local, msgid = line.split('<<|>>', 1)
-            pairs.append((local.strip(), msgid.strip()))
-    return pairs
-
-
-def mail_move_to_trash_by_message_id(rfc_message_id: str):
-    """Move by the immutable RFC 822 Message-Id header (not the volatile
-    local id which can shift during sync).
-    """
-    esc = rfc_message_id.replace('\\', '\\\\').replace('"', '\\"')
-    script = f'''
-    tell application "Mail"
-        set m to first message of mailbox "{INBOX}" of account "{ICLOUD_ACCOUNT}" whose message id is "{esc}"
-        move m to mailbox "{TRASH}" of account "{ICLOUD_ACCOUNT}"
-    end tell
-    '''
-    _osa(script)
-
-
-def mail_move_to_trash(message_id: str):
-    """Legacy: move by volatile local id. Prefer mail_move_to_trash_by_message_id."""
-    script = f'''
-    tell application "Mail"
-        set m to first message of mailbox "{INBOX}" of account "{ICLOUD_ACCOUNT}" whose id is {message_id}
-        move m to mailbox "{TRASH}" of account "{ICLOUD_ACCOUNT}"
-    end tell
-    '''
-    _osa(script)
 
 
 # ---------- Bookends helpers ----------
@@ -859,67 +791,37 @@ def run_eml(eml_path: str, dry_run: bool):
     _report([outcome])
 
 
-def run_message_id(message_id: str, dry_run: bool):
-    source = mail_get_source(message_id)
-    with tempfile.NamedTemporaryFile('w', suffix='.eml', delete=False) as f:
-        f.write(source)
-        tmp_path = f.name
-    fetcher = None if dry_run else PdfFetcher()
-    try:
-        added_dois: set[str] = set()
-        outcome = process_eml(tmp_path, added_dois, dry_run, fetcher)
-        outcome.message_id = message_id
-        if outcome.all_clean and not dry_run:
-            mail_move_to_trash(message_id)
-            log(f'EMAIL DELETED: message id {message_id}')
-        elif not outcome.all_clean:
-            log(f'EMAIL RETAINED: message id {message_id} — see failures.log')
-            _write_failure(outcome)
-    finally:
-        if fetcher:
-            fetcher.close()
-        os.unlink(tmp_path)
-    _maybe_regen_inventory([outcome])
-    _report([outcome])
-
 
 def run_scan(dry_run: bool):
-    pairs = mail_scan_alerts()  # [(local_id, rfc_message_id), ...]
-    log(f'SCAN: {len(pairs)} Scholar alert messages in inbox')
+    """Pull unread Scholar alerts via IMAP, route each through the intake
+    pipeline, and delete handled messages on the server. No dependency on
+    Mail.app or AppleScript.
+    """
+    from mail_imap import fetch_unread_scholar_alerts, move_many_to_trash
+
+    try:
+        messages = fetch_unread_scholar_alerts()
+    except Exception as e:
+        log(f'IMAP SCAN FAILED: {e}')
+        print(f'IMAP scan failed: {e}', file=sys.stderr)
+        return
+
+    log(f'SCAN: {len(messages)} unread Scholar alerts via IMAP')
     added_dois: set[str] = set()
     outcomes = []
+    clean_uids: list[bytes] = []
     fetcher = None if dry_run else PdfFetcher()
     try:
-        for local_id, rfc_msg_id in pairs:
-            try:
-                source = mail_get_source(local_id)
-            except RuntimeError as e:
-                # Local id may have shifted since scan; try by RFC message id
-                log(f'WARN: local id {local_id} stale, trying RFC message id')
-                try:
-                    source = _osa(
-                        f'tell application "Mail" to source of '
-                        f'(first message of mailbox "{INBOX}" of account '
-                        f'"{ICLOUD_ACCOUNT}" whose message id is '
-                        f'"{rfc_msg_id.replace(chr(34), chr(92)+chr(34))}")'
-                    )
-                except RuntimeError as e2:
-                    log(f'SKIP: cannot fetch source for {rfc_msg_id}: {e2}')
-                    continue
+        for m in messages:
             with tempfile.NamedTemporaryFile('w', suffix='.eml', delete=False) as f:
-                f.write(source)
+                f.write(m.source)
                 tmp_path = f.name
             try:
                 outcome = process_eml(tmp_path, added_dois, dry_run, fetcher)
-                outcome.message_id = rfc_msg_id
+                outcome.message_id = m.message_id
                 outcomes.append(outcome)
                 if outcome.all_clean and not dry_run:
-                    try:
-                        mail_move_to_trash_by_message_id(rfc_msg_id)
-                        log(f'EMAIL DELETED: msg-id {rfc_msg_id}')
-                    except RuntimeError as e:
-                        log(f'WARN: delete by RFC id failed for '
-                            f'{rfc_msg_id}: {e}; leaving in inbox')
+                    clean_uids.append(m.uid)
                 elif not outcome.all_clean:
                     _write_failure(outcome)
             finally:
@@ -927,6 +829,15 @@ def run_scan(dry_run: bool):
     finally:
         if fetcher:
             fetcher.close()
+
+    if clean_uids:
+        try:
+            n = move_many_to_trash(clean_uids)
+            log(f'IMAP TRASH: moved {n}/{len(clean_uids)} handled messages '
+                f'to Deleted Messages')
+        except Exception as e:
+            log(f'WARN: IMAP trash move failed: {e}')
+
     _maybe_regen_inventory(outcomes)
     _report(outcomes)
 
@@ -1081,8 +992,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument('--eml', help='process a single .eml file (no Mail interaction)')
-    g.add_argument('--message-id', help='process Mail.app message by id')
-    g.add_argument('--scan', action='store_true', help='scan iCloud INBOX for alerts')
+    g.add_argument('--scan', action='store_true',
+                   help='IMAP-scan iCloud INBOX for unhandled Scholar alerts')
     g.add_argument('--add', metavar='IDENTIFIER',
                    help='add one paper by DOI, arXiv ID, or publisher URL')
     ap.add_argument('--dry-run', action='store_true',
@@ -1091,8 +1002,6 @@ def main():
 
     if args.eml:
         run_eml(args.eml, args.dry_run)
-    elif args.message_id:
-        run_message_id(args.message_id, args.dry_run)
     elif args.scan:
         run_scan(args.dry_run)
     elif args.add:
