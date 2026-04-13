@@ -6,22 +6,31 @@
     <key>Label</key>
     <string>com.miyawaki.paperintake</string>
 
+    <!-- Runs custom_poller.py --tick on a frequent cadence. The tick polls
+         only feeds whose next_poll_at is in the past, so per-feed cadence
+         is honored regardless of how often the tick fires.
+
+         Sleep handling: launchd coalesces missed firings into a single
+         wake-time fire, and the tick processes any overdue feeds during
+         that single fire — natural catchup, no extra logic needed. -->
+
     <key>ProgramArguments</key>
     <array>
         <string>/usr/bin/python3</string>
-        <string>/Users/miyawaki/Documents/Work/tools/paper_intake/nnw_reader.py</string>
-        <string>--scan</string>
+        <string>/Users/miyawaki/Documents/Work/tools/paper_intake/custom_poller.py</string>
+        <string>--tick</string>
+        <string>--max-feeds</string>
+        <string>2</string>
     </array>
 
-    <!-- Run once at login, then every 60 minutes thereafter. Adjust
-         StartInterval (in seconds) to taste. -->
     <key>RunAtLoad</key>
     <true/>
     <key>StartInterval</key>
-    <integer>3600</integer>
+    <integer>300</integer>
 
-    <!-- Keep PATH sane so subprocess calls (claude, codex, gemini, etc.)
-         resolve. launchd does not inherit your shell's PATH. -->
+    <!-- launchd's default PATH is sparse. Provide one that includes
+         Homebrew (claude, codex, gemini, gh) and pyenv if you ever
+         add it. -->
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
@@ -30,25 +39,16 @@
         <string>/Users/miyawaki</string>
     </dict>
 
-    <!-- Pin the working directory so relative paths inside the worker
-         resolve against the tool dir. -->
     <key>WorkingDirectory</key>
     <string>/Users/miyawaki/Documents/Work/tools/paper_intake</string>
 
-    <!-- Capture stdout/stderr separately from the worker's own logfile, so
-         load failures (env / path issues) are visible. -->
     <key>StandardOutPath</key>
     <string>/Users/miyawaki/Documents/Work/tools/paper_intake/launchd.out.log</string>
     <key>StandardErrorPath</key>
     <string>/Users/miyawaki/Documents/Work/tools/paper_intake/launchd.err.log</string>
 
-    <!-- Don't restart on exit. We only want one tick per interval. -->
     <key>KeepAlive</key>
     <false/>
-
-    <!-- Don't run if the system is in a low-priority background state
-         (e.g. on battery, throttled). Optional; remove if you want it
-         to always run on schedule. -->
     <key>LowPriorityIO</key>
     <true/>
     <key>Nice</key>

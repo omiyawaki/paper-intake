@@ -1,0 +1,77 @@
+{
+  "description": "List of journal RSS/Atom feeds the custom poller monitors. Edit freely; one entry per feed.",
+  "feeds": [
+    {
+      "url": "https://agupubs.onlinelibrary.wiley.com/action/showFeed?jc=19422466&type=etoc&feed=rss",
+      "journal": "Journal of Advances in Modeling Earth Systems",
+      "min_poll_interval_s": 900,
+      "max_poll_interval_s": 21600
+    },
+    {
+      "url": "https://agupubs.onlinelibrary.wiley.com/feed/19448007/most-recent",
+      "journal": "Geophysical Research Letters",
+      "min_poll_interval_s": 900,
+      "max_poll_interval_s": 21600
+    },
+    {
+      "url": "https://esd.copernicus.org/xml/rss2_0.xml",
+      "journal": "Earth System Dynamics",
+      "min_poll_interval_s": 900,
+      "max_poll_interval_s": 21600
+    },
+    {
+      "url": "https://iopscience.iop.org/journal/rss/2752-5295",
+      "journal": "Environmental Research: Climate",
+      "min_poll_interval_s": 900,
+      "max_poll_interval_s": 21600
+    },
+    {
+      "url": "https://journals.ametsoc.org/journalissuetocrss/journals/aies/aies-overview.xml",
+      "journal": "AI for Earth Systems",
+      "min_poll_interval_s": 900,
+      "max_poll_interval_s": 21600
+    },
+    {
+      "url": "https://journals.ametsoc.org/journalissuetocrss/journals/atsc/atsc-overview.xml",
+      "journal": "Journal of the Atmospheric Sciences",
+      "min_poll_interval_s": 900,
+      "max_poll_interval_s": 21600
+    },
+    {
+      "url": "https://journals.ametsoc.org/journalissuetocrss/journals/bams/bams-overview.xml",
+      "journal": "Bulletin of the American Meteorological Society",
+      "min_poll_interval_s": 900,
+      "max_poll_interval_s": 21600
+    },
+    {
+      "url": "https://journals.ametsoc.org/journalissuetocrss/journals/clim/clim-overview.xml",
+      "journal": "Journal of Climate",
+      "min_poll_interval_s": 900,
+      "max_poll_interval_s": 21600
+    },
+    {
+      "url": "https://journals.ametsoc.org/journalissuetocrss/journals/mwre/mwre-overview.xml",
+      "journal": "Monthly Weather Review",
+      "min_poll_interval_s": 900,
+      "max_poll_interval_s": 21600
+    },
+    {
+      "url": "https://rmets.onlinelibrary.wiley.com/feed/1477870x/most-recent",
+      "journal": "Quarterly Journal of the Royal Meteorological Society",
+      "min_poll_interval_s": 900,
+      "max_poll_interval_s": 21600
+    },
+    {
+      "url": "https://wcd.copernicus.org/xml/rss2_0.xml",
+      "journal": "Weather and Climate Dynamics",
+      "min_poll_interval_s": 900,
+      "max_poll_interval_s": 21600
+    },
+    {
+      "url": "https://www.pnas.org/action/showFeed?type=searchTopic&taxonomyCode=topic&tagCode=earth-sci",
+      "journal": "PNAS",
+      "min_poll_interval_s": 900,
+      "max_poll_interval_s": 21600
+    }
+  ]
+}
