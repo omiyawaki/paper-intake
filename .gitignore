@@ -1,0 +1,27 @@
+# Runtime logs
+*.log
+
+# Local state files (machine-specific)
+nnw_processed.json
+review_queue.md
+.publisher_lookups_cache.json
+feed_state.json
+
+# Intermediate / draft artifacts
+interests.md.draft*.md
+
+# User-facing email content (sensitive — Scholar alert .eml fixtures
+# contain author tracking IDs and full email envelopes from the user's
+# inbox; keep them local to whoever is debugging)
+fixtures/
+
+# macOS / Python noise
+.DS_Store
+__pycache__/
+*.pyc
+*.pyo
+*.swp
+
+# Editor / OS metadata
+.idea/
+.vscode/

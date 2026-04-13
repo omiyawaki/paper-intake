@@ -1,0 +1,372 @@
+"""PDF acquisition for papers added to Bookends.
+
+Given a (DOI, publisher URL, title) tuple, try to fetch a PDF and save it
+to the Bookends attachments folder as "Title.pdf". Chain:
+
+    1. Build candidate PDF URLs from publisher patterns + Unpaywall.
+    2. For each candidate, launch headless Chromium, load the landing
+       page (to clear any WAF challenge / set session cookies), then
+       fetch the PDF via the browser's shared cookie jar.
+    3. Validate that the response is actually a PDF (%PDF- magic + size).
+    4. Save to attachments folder. Caller sets Bookends attachments property.
+
+Known coverage: AMS Journals, open-access journals without Cloudflare.
+Known misses: Wiley/AGU and PNAS (Cloudflare blocks headless Chromium even
+with stealth patches). Failures are logged clearly so the user can fetch
+those manually via Bookends > Get PDF > From Internet.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import unicodedata
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from typing import Optional
+
+BOOKENDS_ATTACHMENTS_DIR = os.path.expanduser(
+    '~/Library/Mobile Documents/iCloud~com~sonnysoftware~bot/Documents/Attachments'
+)
+
+SAFARI_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+)
+
+
+# ---------- candidate PDF URL construction ----------
+
+@dataclass
+class Candidate:
+    label: str
+    landing_url: str
+    pdf_url: str
+
+
+def build_candidates(doi: str, publisher_url: str) -> list[Candidate]:
+    """Return candidate PDF URLs to try, in order of expected success."""
+    out: list[Candidate] = []
+    prefix = doi.split('/', 1)[0] if '/' in doi else ''
+
+    # AMS (10.1175): alert URL is ".../<id>.xml" — swap to ".pdf".
+    if prefix == '10.1175' and publisher_url.endswith('.xml'):
+        pdf = publisher_url[:-4] + '.pdf'
+        out.append(Candidate('ams-xml-to-pdf', publisher_url, pdf))
+
+    # Wiley / AGU (10.1029, 10.1002, ...): /doi/pdfdirect/ then /doi/pdf/.
+    if 'wiley' in publisher_url or prefix in ('10.1002', '10.1029'):
+        host = 'agupubs.onlinelibrary.wiley.com' if prefix == '10.1029' else 'onlinelibrary.wiley.com'
+        out.append(Candidate(
+            'wiley-pdfdirect',
+            f'https://{host}/doi/{doi}',
+            f'https://{host}/doi/pdfdirect/{doi}?download=true',
+        ))
+        out.append(Candidate(
+            'wiley-pdf',
+            f'https://{host}/doi/{doi}',
+            f'https://{host}/doi/pdf/{doi}',
+        ))
+
+    # PNAS (10.1073)
+    if prefix == '10.1073':
+        out.append(Candidate(
+            'pnas-pdf',
+            f'https://www.pnas.org/doi/{doi}',
+            f'https://www.pnas.org/doi/pdf/{doi}',
+        ))
+        out.append(Candidate(
+            'pnas-epdf',
+            f'https://www.pnas.org/doi/{doi}',
+            f'https://www.pnas.org/doi/epdf/{doi}',
+        ))
+
+    # Nature (10.1038/<id>)
+    m = re.match(r'10\.1038/(.+)$', doi)
+    if m:
+        nid = m.group(1)
+        out.append(Candidate(
+            'nature-articles-pdf',
+            f'https://www.nature.com/articles/{nid}',
+            f'https://www.nature.com/articles/{nid}.pdf',
+        ))
+
+    # arXiv (10.48550/arXiv.XXXX.XXXXX)
+    m = re.match(r'10\.48550/arXiv\.(.+)$', doi, re.IGNORECASE)
+    if m:
+        aid = m.group(1)
+        out.append(Candidate(
+            'arxiv-pdf',
+            f'https://arxiv.org/abs/{aid}',
+            f'https://arxiv.org/pdf/{aid}.pdf',
+        ))
+
+    # EGUsphere preprints (10.5194/egusphere-YYYY-NNNN) and EGU final
+    # publications (10.5194/<journal>-...). Both serve PDFs at predictable
+    # paths under copernicus.org.
+    m = re.match(r'10\.5194/egusphere-(\d+-\d+)$', doi)
+    if m:
+        slug = f'egusphere-{m.group(1)}'
+        out.append(Candidate(
+            'egusphere-preprint-pdf',
+            f'https://egusphere.copernicus.org/preprints/{m.group(1).split("-")[0]}/{slug}/',
+            f'https://egusphere.copernicus.org/preprints/{m.group(1).split("-")[0]}/{slug}/{slug}.pdf',
+        ))
+
+    # Research Square preprints
+    m = re.match(r'10\.21203/rs\.3\.(rs-\d+)/v\d+$', doi)
+    if m:
+        rsid = m.group(1)
+        out.append(Candidate(
+            'researchsquare-pdf',
+            f'https://www.researchsquare.com/article/{rsid}/v1',
+            f'https://www.researchsquare.com/article/{rsid}/v1/pdf',
+        ))
+
+    # Unpaywall — adds any direct PDF URLs it knows about.
+    for up in _unpaywall_pdf_candidates(doi):
+        out.append(up)
+
+    # CrossRef `link` field (populated by some publishers).
+    for cr in _crossref_link_candidates(doi):
+        out.append(cr)
+
+    # Dedupe preserving order.
+    seen = set()
+    unique = []
+    for c in out:
+        if c.pdf_url not in seen:
+            seen.add(c.pdf_url)
+            unique.append(c)
+    return unique
+
+
+def _unpaywall_pdf_candidates(doi: str) -> list[Candidate]:
+    url = (f'https://api.unpaywall.org/v2/{urllib.parse.quote(doi, safe="/")}'
+           f'?email=omiyawaki@icloud.com')
+    try:
+        with urllib.request.urlopen(url, timeout=10) as r:
+            data = json.load(r)
+    except Exception:
+        return []
+    out = []
+    for loc in data.get('oa_locations', []):
+        pdf = loc.get('url_for_pdf')
+        if not pdf:
+            continue
+        landing = loc.get('url_for_landing_page') or pdf
+        host = loc.get('host_type') or 'unpaywall'
+        out.append(Candidate(f'unpaywall-{host}', landing, pdf))
+    return out
+
+
+def _crossref_link_candidates(doi: str) -> list[Candidate]:
+    url = f'https://api.crossref.org/works/{urllib.parse.quote(doi, safe="/")}'
+    try:
+        req = urllib.request.Request(url, headers={
+            'User-Agent': 'paper-intake/0.1 (mailto:omiyawaki@icloud.com)'
+        })
+        with urllib.request.urlopen(req, timeout=10) as r:
+            data = json.load(r)
+    except Exception:
+        return []
+    msg = data.get('message', {})
+    landing = f'https://doi.org/{doi}'
+    out = []
+    for link in msg.get('link', []):
+        if link.get('content-type') == 'application/pdf':
+            out.append(Candidate('crossref-link', landing, link['URL']))
+    return out
+
+
+# ---------- headless Chromium fetcher ----------
+
+class PdfFetcher:
+    """Reusable headless Chromium fetcher. Call .close() when done."""
+
+    def __init__(self):
+        self._pw = None
+        self._browser = None
+        self._ctx = None
+
+    def _ensure(self):
+        if self._ctx is not None:
+            return
+        from playwright.sync_api import sync_playwright
+        self._pw = sync_playwright().start()
+        self._browser = self._pw.chromium.launch(headless=True)
+        self._ctx = self._browser.new_context(
+            user_agent=SAFARI_UA, accept_downloads=True
+        )
+
+    def close(self):
+        if self._ctx is not None:
+            try:
+                self._ctx.close()
+                self._browser.close()
+                self._pw.stop()
+            except Exception:
+                pass
+            self._ctx = None
+
+    def try_candidate(self, c: Candidate, landing_wait_ms: int = 3000,
+                      timeout_ms: int = 30000) -> Optional[bytes]:
+        """Try a single candidate. Returns PDF bytes on success, else None."""
+        self._ensure()
+        page = self._ctx.new_page()
+        try:
+            try:
+                page.goto(c.landing_url, wait_until='domcontentloaded',
+                          timeout=timeout_ms)
+            except Exception:
+                pass
+            page.wait_for_timeout(landing_wait_ms)
+            # Use ctx.request so we inherit cookies from the landing load.
+            try:
+                r = self._ctx.request.get(c.pdf_url, timeout=timeout_ms)
+            except Exception:
+                return None
+            if r.status != 200:
+                return None
+            ct = (r.headers.get('content-type') or '').lower()
+            if 'pdf' not in ct:
+                return None
+            try:
+                body = r.body()
+            except Exception:
+                return None
+            if not body[:5].startswith(b'%PDF-'):
+                return None
+            if len(body) < 20_000:  # sanity: real PDFs are > ~20KB
+                return None
+            return body
+        finally:
+            page.close()
+
+
+# ---------- filesystem ----------
+
+_FORBIDDEN = r'/\\:*?"<>|'
+
+
+def sanitize_title(title: str, max_len: int = 200) -> str:
+    """Produce a filesystem-safe filename base. Preserves Unicode."""
+    # Normalize Unicode so visually-similar chars collapse (NFC).
+    t = unicodedata.normalize('NFC', title)
+    # Replace forbidden chars with space, collapse whitespace.
+    t = ''.join(' ' if ch in _FORBIDDEN else ch for ch in t)
+    t = re.sub(r'\s+', ' ', t).strip().rstrip('.')  # macOS dislikes trailing dots
+    if len(t) > max_len:
+        t = t[:max_len].rstrip()
+    return t
+
+
+def save_to_attachments(body: bytes, title: str,
+                        dir_path: Optional[str] = None) -> str:
+    if dir_path is None:
+        dir_path = BOOKENDS_ATTACHMENTS_DIR
+    """Save bytes to the attachments folder as '<title>.pdf'. Returns the
+    filename (not full path), suitable for the Bookends attachments property.
+
+    If a file with the same name already exists and is not our new bytes,
+    append a numeric suffix.
+    """
+    os.makedirs(dir_path, exist_ok=True)
+    base = sanitize_title(title)
+    name = f'{base}.pdf'
+    dest = os.path.join(dir_path, name)
+    if os.path.exists(dest):
+        # If same size AND same first bytes, assume it's the same file.
+        if os.path.getsize(dest) == len(body):
+            with open(dest, 'rb') as f:
+                if f.read(128) == body[:128]:
+                    return name
+        # Append numeric suffix.
+        n = 2
+        while True:
+            alt = f'{base} ({n}).pdf'
+            if not os.path.exists(os.path.join(dir_path, alt)):
+                name = alt
+                dest = os.path.join(dir_path, alt)
+                break
+            n += 1
+    # Atomic write via tempfile in same directory, then rename.
+    fd, tmp = tempfile.mkstemp(dir=dir_path, prefix='.paper_intake_',
+                               suffix='.pdf.part')
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(body)
+        os.rename(tmp, dest)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except Exception:
+            pass
+        raise
+    return name
+
+
+# ---------- top-level ----------
+
+@dataclass
+class FetchResult:
+    filename: Optional[str]
+    candidate_label: Optional[str]
+    tried: list[str]
+    reason: str = ''
+
+
+def fetch_pdf(doi: str, publisher_url: str, title: str,
+              fetcher: Optional[PdfFetcher] = None) -> FetchResult:
+    """Try the candidate chain. Save on first success. Return FetchResult.
+
+    Each candidate is attempted twice (with a brief backoff) to absorb the
+    transient 403 / WAF challenges that publisher CDNs occasionally throw
+    at headless browsers even when the same URL works seconds earlier.
+    """
+    import time
+    candidates = build_candidates(doi, publisher_url)
+    if not candidates:
+        return FetchResult(None, None, [], 'no candidates')
+    owned = fetcher is None
+    f = fetcher or PdfFetcher()
+    tried: list[str] = []
+    try:
+        for c in candidates:
+            tried.append(c.label)
+            body = f.try_candidate(c)
+            if not body:
+                # One retry after a short pause — many CDN failures clear
+                # within a few seconds (rate-limit windows, WAF cookies).
+                time.sleep(3)
+                body = f.try_candidate(c)
+            if body:
+                name = save_to_attachments(body, title)
+                return FetchResult(name, c.label, tried)
+    finally:
+        if owned:
+            f.close()
+    return FetchResult(None, None, tried, 'all candidates failed')
+
+
+# ---------- CLI (smoke test) ----------
+
+if __name__ == '__main__':
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--doi', required=True)
+    ap.add_argument('--url', default='', help='publisher URL from alert')
+    ap.add_argument('--title', required=True)
+    ap.add_argument('--out', default=BOOKENDS_ATTACHMENTS_DIR)
+    args = ap.parse_args()
+    res = fetch_pdf(args.doi, args.url, args.title)
+    print(json.dumps({
+        'filename': res.filename,
+        'candidate': res.candidate_label,
+        'tried': res.tried,
+        'reason': res.reason,
+    }, indent=2))

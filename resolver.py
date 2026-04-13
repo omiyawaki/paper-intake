@@ -1,0 +1,460 @@
+"""DOI resolution for Google Scholar alert emails.
+
+Pipeline:
+    parse_alert(eml_path)          -> list[Paper]
+    classify(paper)                -> 'published' | 'preprint' | 'abstract'
+    resolve_doi(paper)             -> Resolution
+    verify_doi(doi, title)         -> (ok: bool, crossref_title: str)
+
+Resolution chain:
+    1. publishers.json URL patterns (data-driven, no network)
+    2. CrossRef title+author query (API)
+
+Unknown publisher handling:
+    When no pattern in publishers.json matches, we do NOT silently fall
+    through. The paper is recorded in unknown_publishers.log with a
+    ready-to-paste Claude prompt, and the email is left in the inbox.
+"""
+from __future__ import annotations
+
+import email
+import json
+import os
+import re
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from email import policy
+from typing import Optional
+
+TOOL_DIR = os.path.dirname(os.path.abspath(__file__))
+PUBLISHERS_PATH = os.path.join(TOOL_DIR, 'publishers.json')
+UNKNOWN_LOG = os.path.join(TOOL_DIR, 'unknown_publishers.log')
+
+
+# ---------- parsing ----------
+
+@dataclass
+class Paper:
+    title: str
+    authors_line: str
+    publisher_url: str
+    source_eml: str = ""
+    alert_author: str = ""  # the author whose alert this came from (from subject)
+
+
+_ARTICLE_RE = re.compile(
+    r'<a href="(https://scholar\.google\.com/scholar_url\?[^"]+)"[^>]*'
+    r'class="gse_alrt_title"[^>]*>([^<]+)</a>'
+    r'.*?<div style="color:#006621[^"]*">([^<]+)</div>',
+    re.DOTALL,
+)
+
+
+def parse_alert(eml_path: str) -> list[Paper]:
+    with open(eml_path) as f:
+        msg = email.message_from_file(f, policy=policy.default)
+    subject = msg.get('Subject', '')
+    alert_author = re.sub(r'\s*-\s*new articles\s*$', '', subject).strip()
+    body = msg.get_body(preferencelist=('html',))
+    html = body.get_content() if body else msg.get_content()
+    papers = []
+    for m in _ARTICLE_RE.finditer(html):
+        scholar_url, title, meta = m.group(1), m.group(2), m.group(3)
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(scholar_url).query)
+        pub_url = qs.get('url', [''])[0]
+        papers.append(Paper(
+            title=_clean(title),
+            authors_line=_clean(meta),
+            publisher_url=pub_url,
+            source_eml=eml_path,
+            alert_author=alert_author,
+        ))
+    return papers
+
+
+def _clean(s: str) -> str:
+    return re.sub(r'\s+', ' ', s.replace('\u00a0', ' ')).strip()
+
+
+# ---------- classification ----------
+
+# Hosts whose URLs always point to non-paper artifacts (conference abstracts,
+# meeting programs, etc.). These are skipped entirely.
+_ABSTRACT_HOSTS = ('meetingorganizer.copernicus.org',)
+
+# Hosts whose URLs point to preprints. We still ADD these to Bookends, but
+# tag them as preprints so the supersession logic can later replace them when
+# the journal version of the same paper appears.
+_PREPRINT_HOSTS = (
+    'egusphere.copernicus.org', 'researchsquare.com', 'arxiv.org',
+    'biorxiv.org', 'medrxiv.org', 'ssrn.com', 'papers.ssrn.com',
+    'chemrxiv.org', 'osf.io', 'preprints.org', 'essopenarchive.org',
+)
+
+
+def classify(paper: Paper) -> str:
+    """Returns 'add_journal' | 'add_preprint' | 'abstract'.
+
+    Both 'add_*' variants are processed by the worker; the distinction matters
+    only for downstream supersession logic.
+    """
+    host = urllib.parse.urlparse(paper.publisher_url).netloc.lower()
+    if any(h in host for h in _ABSTRACT_HOSTS):
+        return 'abstract'
+    if any(h in host for h in _PREPRINT_HOSTS):
+        return 'add_preprint'
+    return 'add_journal'
+
+
+# DOI prefixes whose entries are preprints (independent of source URL host —
+# useful when classifying an existing Bookends entry by DOI alone).
+_PREPRINT_DOI_PREFIXES = {
+    '10.48550',  # arxiv
+    '10.5194',   # EGU (note: EGU has both preprint and journal DOIs under
+                 # this prefix — egusphere-* are preprints, others journals.
+                 # See is_preprint_doi for the refined check.)
+    '10.1101',   # biorxiv / medrxiv
+    '10.21203',  # research square
+    '10.31219',  # OSF preprints
+    '10.26434',  # chemrxiv
+    '10.20944',  # preprints.org
+}
+
+
+def is_preprint_doi(doi: str) -> bool:
+    """Best-effort: does this DOI belong to a preprint server?"""
+    if not doi:
+        return False
+    prefix = doi.split('/', 1)[0]
+    if prefix not in _PREPRINT_DOI_PREFIXES:
+        return False
+    if prefix == '10.5194':
+        # EGU prefix covers both preprints (egusphere-*) and final journal
+        # publications (acp-, gmd-, esd-, ...). Only the egusphere ones are
+        # preprints.
+        return 'egusphere' in doi.lower()
+    return True
+
+
+# ---------- data-driven DOI extraction ----------
+
+_PUBLISHERS_CACHE = None
+
+
+def load_publishers() -> list[dict]:
+    global _PUBLISHERS_CACHE
+    if _PUBLISHERS_CACHE is None:
+        with open(PUBLISHERS_PATH) as f:
+            _PUBLISHERS_CACHE = json.load(f)['entries']
+    return _PUBLISHERS_CACHE
+
+
+def doi_from_url(url: str) -> tuple[Optional[str], Optional[str]]:
+    """Return (doi, entry_name) or (None, None) if no pattern matches."""
+    host = urllib.parse.urlparse(url).netloc.lower()
+    for entry in load_publishers():
+        if entry.get('status') == 'broken':
+            continue
+        hc = entry.get('host_contains', '')
+        if hc and hc not in host:
+            continue
+        m = re.search(entry['url_pattern'], url)
+        if not m:
+            continue
+        groups = (m.group(0),) + m.groups()
+        try:
+            doi = entry['doi_template'].format(*groups)
+        except (IndexError, KeyError):
+            continue
+        return doi, entry['name']
+    return None, None
+
+
+# ---------- CrossRef ----------
+
+def first_author_surname(authors_line: str) -> str:
+    first = authors_line.split(',')[0].strip()
+    parts = first.split()
+    return parts[-1] if parts else ''
+
+
+def _title_similar(a: str, b: str) -> bool:
+    norm = lambda s: re.sub(r'[^a-z0-9]+', ' ', s.lower()).strip()
+    aw, bw = set(norm(a).split()), set(norm(b).split())
+    if not aw or not bw:
+        return False
+    return len(aw & bw) / max(len(aw), len(bw)) >= 0.7
+
+
+def doi_from_crossref(title: str, surname: str = '',
+                      timeout: float = 10.0) -> Optional[str]:
+    params = {'query.title': title, 'rows': '5'}
+    if surname:
+        params['query.author'] = surname
+    url = 'https://api.crossref.org/works?' + urllib.parse.urlencode(params)
+    try:
+        req = urllib.request.Request(url, headers={
+            'User-Agent': 'paper-intake/0.1 (mailto:omiyawaki@icloud.com)'
+        })
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.load(r)
+    except Exception:
+        return None
+    for item in data.get('message', {}).get('items', []):
+        cr_title = (item.get('title') or [''])[0]
+        if _title_similar(title, cr_title):
+            return item.get('DOI')
+    return None
+
+
+def crossref_metadata(doi: str, timeout: float = 10.0) -> Optional[dict]:
+    """Fetch title + authors + journal + abstract for a DOI from CrossRef.
+
+    Returns dict with keys: title, authors, journal, abstract, year.
+    None on failure. Abstract may be empty if CrossRef has no abstract for
+    the DOI (common for older or non-Crossref-deposited papers).
+    """
+    url = f'https://api.crossref.org/works/{urllib.parse.quote(doi, safe="/")}'
+    try:
+        req = urllib.request.Request(url, headers={
+            'User-Agent': 'paper-intake/0.1 (mailto:omiyawaki@icloud.com)'
+        })
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.load(r)
+    except Exception:
+        return None
+    msg = data.get('message') or {}
+    title = (msg.get('title') or [''])[0]
+    authors = []
+    for a in msg.get('author') or []:
+        family = a.get('family') or ''
+        given = a.get('given') or ''
+        if family:
+            authors.append(f"{family}, {given}".rstrip(', '))
+    if not title:
+        return None
+    abstract = msg.get('abstract') or ''
+    # CrossRef abstracts come as JATS XML (<jats:p>...</jats:p>). Strip tags.
+    if abstract:
+        abstract = re.sub(r'<[^>]+>', ' ', abstract)
+        abstract = re.sub(r'\s+', ' ', abstract).strip()
+    journal = ''
+    cont = msg.get('container-title') or []
+    if cont:
+        journal = cont[0]
+    year = ''
+    issued = (msg.get('issued') or {}).get('date-parts') or [[]]
+    if issued and issued[0]:
+        year = str(issued[0][0])
+    return {
+        'title': title,
+        'authors': '\n'.join(authors),
+        'journal': journal,
+        'abstract': abstract,
+        'year': year,
+    }
+
+
+def normalize_identifier(s: str) -> Optional[str]:
+    """Normalize a user-supplied identifier (DOI, arxiv ID, URL) to a DOI.
+
+    Accepts:
+      - bare DOI: 10.1175/JCLI-D-25-0001.1
+      - DOI URL: https://doi.org/10.1175/JCLI-D-25-0001.1
+      - arxiv ID: 2401.12345 or arXiv:2401.12345
+      - arxiv URL: https://arxiv.org/abs/2401.12345
+      - publisher landing page: routed through doi_from_url() for DOI extraction
+    """
+    s = s.strip()
+    # arXiv prefix
+    m = re.match(r'(?:arxiv:)?(\d{4}\.\d{4,5})$', s, re.IGNORECASE)
+    if m:
+        return f'10.48550/arXiv.{m.group(1)}'
+    # arXiv URL
+    m = re.search(r'arxiv\.org/abs/(\d{4}\.\d{4,5})', s)
+    if m:
+        return f'10.48550/arXiv.{m.group(1)}'
+    # bare DOI
+    m = re.match(r'(10\.\d{4,9}/[^\s]+)$', s)
+    if m:
+        return m.group(1)
+    # any URL / string with a doi.org/ component
+    m = re.search(r'(?:dx\.)?doi\.org/(10\.\d{4,9}/[^\s?#]+)', s)
+    if m:
+        return m.group(1)
+    # publisher landing page → try the publishers.json patterns
+    if s.startswith('http'):
+        doi, _ = doi_from_url(s)
+        if doi:
+            return doi
+    return None
+
+
+def verify_doi(doi: str, expected_title: str,
+               timeout: float = 10.0) -> tuple[bool, str]:
+    """Round-trip a DOI through CrossRef to catch wrong-but-plausible matches."""
+    url = f'https://api.crossref.org/works/{urllib.parse.quote(doi, safe="/")}'
+    try:
+        req = urllib.request.Request(url, headers={
+            'User-Agent': 'paper-intake/0.1 (mailto:omiyawaki@icloud.com)'
+        })
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.load(r)
+    except Exception as e:
+        return False, f'crossref error: {e}'
+    cr_title = (data.get('message', {}).get('title') or [''])[0]
+    return _title_similar(expected_title, cr_title), cr_title
+
+
+# ---------- top-level resolver ----------
+
+@dataclass
+class Resolution:
+    doi: Optional[str]
+    method: str  # 'url:<entry>' | 'crossref' | 'unknown_publisher' | 'failed'
+    reason: str = ''
+    verified: bool = False
+    crossref_title: str = ''
+
+
+def resolve_doi(paper: Paper, verify: bool = True) -> Resolution:
+    doi, entry = doi_from_url(paper.publisher_url)
+    if doi:
+        res = Resolution(doi, f'url:{entry}')
+        if verify:
+            ok, cr_title = verify_doi(doi, paper.title)
+            res.verified, res.crossref_title = ok, cr_title
+            if not ok:
+                res.reason = f'crossref title mismatch: "{cr_title[:80]}"'
+        return res
+    # No URL pattern matched → breadcrumb, do not fall through to CrossRef.
+    # CrossRef fallback is only used when explicitly requested (see
+    # resolve_doi_with_crossref_fallback) because silent name-match can add
+    # the wrong paper to Bookends.
+    return Resolution(None, 'unknown_publisher',
+                      reason=f'no publishers.json entry matches {paper.publisher_url}')
+
+
+def resolve_doi_with_crossref_fallback(paper: Paper) -> Resolution:
+    """Only use after supervised review has OK'd CrossRef as acceptable."""
+    res = resolve_doi(paper)
+    if res.doi:
+        return res
+    doi = doi_from_crossref(paper.title, first_author_surname(paper.authors_line))
+    if doi:
+        ok, cr_title = verify_doi(doi, paper.title)
+        return Resolution(doi, 'crossref', verified=ok, crossref_title=cr_title)
+    return Resolution(None, 'failed', 'unknown publisher and CrossRef missed')
+
+
+# ---------- breadcrumb: unknown publisher log + copy-paste prompt ----------
+
+def log_unknown_publisher(paper: Paper) -> str:
+    """Append an entry to unknown_publishers.log. Returns the copy-paste prompt."""
+    host = urllib.parse.urlparse(paper.publisher_url).netloc
+    suggested_pattern, suggested_template = _suggest_pattern(paper.publisher_url)
+    ts = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
+    prompt = _build_prompt(paper, host, suggested_pattern, suggested_template)
+    entry = f"""
+================================================================================
+[{ts}] UNKNOWN PUBLISHER
+Source email: {paper.source_eml}
+Alert author: {paper.alert_author}
+Title:        {paper.title}
+Authors:      {paper.authors_line}
+Host:         {host}
+URL:          {paper.publisher_url}
+Suggested pattern:  {suggested_pattern or '(none — could not infer)'}
+Suggested template: {suggested_template or '(none)'}
+
+--- COPY-PASTE PROMPT FOR NEW CLAUDE SESSION ---
+{prompt}
+--- END PROMPT ---
+"""
+    with open(UNKNOWN_LOG, 'a') as f:
+        f.write(entry)
+    return prompt
+
+
+def _suggest_pattern(url: str) -> tuple[Optional[str], Optional[str]]:
+    """Best-effort regex + template inference from a single URL."""
+    m = re.search(r'(10\.\d{4,9}/[^\s?#]+)', url)
+    if m:
+        doi = m.group(1)
+        escaped = re.escape(doi).replace('/', r'/')
+        pattern = url.replace(doi, '(10\\.\\d{4,9}/[^\\s?#]+)')
+        pattern = re.escape(pattern).replace(
+            re.escape('(10\\.\\d{4,9}/[^\\s?#]+)'),
+            '(10\\.\\d{4,9}/[^\\s?#]+)'
+        )
+        return '(10\\.\\d{4,9}/[^\\s?#]+)', '{1}'
+    return None, None
+
+
+def _build_prompt(paper: Paper, host: str, suggested_pattern: Optional[str],
+                  suggested_template: Optional[str]) -> str:
+    return f"""I'm extending the paper_intake tool at \
+`~/Documents/Work/tools/paper_intake/` to handle a new publisher it hasn't \
+seen before.
+
+Please:
+1. Read `resolver.py` and `publishers.json` to understand how publisher \
+entries work.
+2. Investigate the URL below to determine the correct regex and DOI template \
+for this publisher. Start by fetching the URL and looking for a \
+`citation_doi` meta tag, or by inspecting the URL structure. You may also \
+cross-check via CrossRef.
+3. Add a new entry to `publishers.json` with a validated pattern, filling \
+in `sample_url`, `sample_doi`, `last_verified` (today), and any quirks in \
+`notes`.
+4. Verify the pattern by running `python3 resolver.py fixtures/<the-eml>` \
+and confirming the DOI round-trips through CrossRef.
+5. Re-run the worker so the queued email is processed.
+
+New publisher details:
+  Title:    {paper.title}
+  Authors:  {paper.authors_line}
+  Host:     {host}
+  URL:      {paper.publisher_url}
+  Source:   {paper.source_eml}
+  Alert:    {paper.alert_author}
+
+My best guess at the pattern (verify before using):
+  url_pattern:  {suggested_pattern or '(could not infer — investigate manually)'}
+  doi_template: {suggested_template or '(could not infer)'}
+
+See the full breadcrumb entry in `unknown_publishers.log`.
+"""
+
+
+# ---------- CLI ----------
+
+if __name__ == '__main__':
+    import sys
+    import glob
+    paths = sys.argv[1:] or sorted(glob.glob(os.path.join(TOOL_DIR, 'fixtures', '*.eml')))
+    totals = {'published': 0, 'preprint': 0, 'abstract': 0,
+              'resolved': 0, 'verified': 0, 'unknown': 0}
+    for p in paths:
+        for paper in parse_alert(p):
+            cls = classify(paper)
+            totals[cls] = totals.get(cls, 0) + 1
+            print(f"\n[{os.path.basename(p)}] {paper.title[:70]}")
+            print(f"  class: {cls}")
+            if cls == 'abstract':
+                continue
+            res = resolve_doi(paper)
+            if res.doi:
+                totals['resolved'] += 1
+                if res.verified:
+                    totals['verified'] += 1
+                v = 'verified' if res.verified else f'UNVERIFIED: {res.reason}'
+                print(f"  doi:   {res.doi}  (via {res.method}, {v})")
+            else:
+                totals['unknown'] += 1
+                print(f"  PAUSE: {res.reason}")
+                log_unknown_publisher(paper)
+                print(f"  -> appended to unknown_publishers.log with copy-paste prompt")
+    print(f"\n=== totals: {totals} ===")

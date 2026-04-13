@@ -1,0 +1,116 @@
+{
+  "_schema": {
+    "description": "Publisher URL patterns for DOI extraction. Entries are tried in order; first match wins. Edit this file when a publisher's URL format changes or to add a new publisher.",
+    "fields": {
+      "host_contains": "Substring that must appear in the URL's netloc for this entry to apply (cheap filter before regex).",
+      "url_pattern": "Regex applied to the full URL. Capture groups feed doi_template.",
+      "doi_template": "Python str.format template using {1}, {2}, ... for captured groups. Use {0} for the full match.",
+      "status": "validated | provisional | broken",
+      "last_verified": "YYYY-MM-DD — date a real sample from this publisher last round-tripped through CrossRef successfully.",
+      "sample_url": "An example URL this entry was validated against.",
+      "sample_doi": "The DOI sample_url should resolve to.",
+      "notes": "Human notes on quirks."
+    }
+  },
+  "entries": [
+    {
+      "name": "doi.org",
+      "host_contains": "doi.org",
+      "url_pattern": "(?:dx\\.)?doi\\.org/(10\\.\\d{4,9}/[^\\s?#]+)",
+      "doi_template": "{1}",
+      "status": "validated",
+      "last_verified": "2026-04-12",
+      "sample_url": "https://doi.org/10.1175/JCLI-D-25-0536.1",
+      "sample_doi": "10.1175/JCLI-D-25-0536.1",
+      "notes": "Generic. Any URL routing through doi.org already contains the DOI."
+    },
+    {
+      "name": "ams-journals",
+      "host_contains": "journals.ametsoc.org",
+      "url_pattern": "journals\\.ametsoc\\.org/.*/([A-Z]+-D-\\d+-\\d+\\.\\d+)",
+      "doi_template": "10.1175/{1}",
+      "status": "validated",
+      "last_verified": "2026-04-12",
+      "sample_url": "https://journals.ametsoc.org/view/journals/clim/aop/JCLI-D-25-0536.1/JCLI-D-25-0536.1.xml",
+      "sample_doi": "10.1175/JCLI-D-25-0536.1",
+      "notes": "AMS article IDs (e.g. JCLI-D-25-0536.1) are literally the DOI suffix under the 10.1175 prefix."
+    },
+    {
+      "name": "nature",
+      "host_contains": "nature.com",
+      "url_pattern": "nature\\.com/articles/([^/?#]+)",
+      "doi_template": "10.1038/{1}",
+      "status": "provisional",
+      "last_verified": null,
+      "sample_url": null,
+      "sample_doi": null,
+      "notes": "Pattern from general knowledge; not yet validated against a real alert URL."
+    },
+    {
+      "name": "arxiv-abs",
+      "host_contains": "arxiv.org",
+      "url_pattern": "arxiv\\.org/abs/(\\d{4}\\.\\d{4,5})",
+      "doi_template": "10.48550/arXiv.{1}",
+      "status": "validated",
+      "last_verified": "2026-04-12",
+      "sample_url": "https://arxiv.org/abs/2202.11214",
+      "sample_doi": "10.48550/arXiv.2202.11214",
+      "notes": "arXiv assigns a CrossRef DOI under prefix 10.48550. Modern arxiv IDs are YYMM.NNNNN; older ones use category prefix and are not handled here."
+    },
+    {
+      "name": "copernicus-journal",
+      "host_contains": "copernicus.org",
+      "url_pattern": "([a-z]+)\\.copernicus\\.org/articles/(\\d+)/(\\d+)/(\\d+)",
+      "doi_template": "10.5194/{1}-{2}-{3}-{4}",
+      "status": "provisional",
+      "last_verified": null,
+      "sample_url": "https://acp.copernicus.org/articles/24/123/2024/",
+      "sample_doi": "10.5194/acp-24-123-2024",
+      "notes": "Copernicus EGU final journal publications (ACP, GMD, ESD, BG, TC, CP, etc.). The URL component <journal>.copernicus.org/articles/<vol>/<page>/<year> maps directly to DOI 10.5194/<journal>-<vol>-<page>-<year>. Provisional until validated against a real alert."
+    },
+    {
+      "name": "egusphere-preprint",
+      "host_contains": "egusphere.copernicus.org",
+      "url_pattern": "egusphere\\.copernicus\\.org/preprints/\\d+/(egusphere-\\d+-\\d+)",
+      "doi_template": "10.5194/{1}",
+      "status": "validated",
+      "last_verified": "2026-04-12",
+      "sample_url": "https://egusphere.copernicus.org/preprints/2026/egusphere-2026-1698/",
+      "sample_doi": "10.5194/egusphere-2026-1698",
+      "notes": "EGUsphere preprint server. DOI suffix is the path component."
+    },
+    {
+      "name": "biorxiv",
+      "host_contains": "biorxiv.org",
+      "url_pattern": "biorxiv\\.org/content/(10\\.1101/[^/?#]+?)(?:v\\d+)?(?:\\.full|/abstract|/full|/?$)",
+      "doi_template": "{1}",
+      "status": "provisional",
+      "last_verified": null,
+      "sample_url": null,
+      "sample_doi": null,
+      "notes": "bioRxiv preprints. DOI 10.1101/<id> is in the URL path. Pattern strips trailing version and view-mode segments."
+    },
+    {
+      "name": "researchsquare",
+      "host_contains": "researchsquare.com",
+      "url_pattern": "researchsquare\\.com/article/(rs-[\\d]+)",
+      "doi_template": "10.21203/rs.3.{1}/v1",
+      "status": "validated",
+      "last_verified": "2026-04-12",
+      "sample_url": "https://www.researchsquare.com/article/rs-9248956/latest.pdf",
+      "sample_doi": "10.21203/rs.3.rs-9248956/v1",
+      "notes": "Research Square. DOI format is 10.21203/rs.3.<rs-id>/v<N>. Template assumes v1 — if a paper has been revised, may need updating."
+    },
+    {
+      "name": "generic-doi-segment",
+      "host_contains": "",
+      "url_pattern": "/doi/(?:pdf/|abs/|full/|epdf/)?(10\\.\\d{4,9}/[^\\s?#]+)",
+      "doi_template": "{1}",
+      "status": "validated",
+      "last_verified": "2026-04-12",
+      "sample_url": "https://agupubs.onlinelibrary.wiley.com/doi/pdf/10.1029/2025GL118822",
+      "sample_doi": "10.1029/2025GL118822",
+      "notes": "Catches Wiley, PNAS (pnas.org/doi/full/...), Taylor & Francis, Oxford, and many others that embed the DOI in a /doi/ path segment. Keep near the end so specific publishers can override."
+    }
+  ]
+}

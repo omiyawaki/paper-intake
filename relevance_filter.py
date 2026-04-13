@@ -1,0 +1,445 @@
+"""LLM-based relevance filter for incoming papers.
+
+Decides whether a paper should be saved to Bookends, queued for human review,
+or skipped. Reads two profile files:
+    - interests.md         (auto-generated topic profile from library)
+    - interests_context.md (hand-curated philosophical preferences)
+
+Two LLM backends, both subscription-billed via their respective CLIs:
+    - claude:  anthropic claude-code CLI
+    - codex:   openai codex CLI
+
+Both use JSON-Schema-constrained output so the verdict is structured.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, asdict
+from typing import Optional
+
+TOOL_DIR = os.path.dirname(os.path.abspath(__file__))
+INTERESTS_PATH = os.path.join(TOOL_DIR, 'interests.md')
+CONTEXT_PATH = os.path.join(TOOL_DIR, 'interests_context.md')
+
+
+VERDICT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "decision": {"type": "string", "enum": ["save", "maybe", "skip"]},
+        "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+        "reason": {"type": "string", "maxLength": 500},
+    },
+    "required": ["decision", "confidence", "reason"],
+    "additionalProperties": False,
+}
+
+
+@dataclass
+class PaperMeta:
+    title: str
+    authors: str  # comma- or newline-separated
+    journal: str = ''
+    abstract: str = ''
+    doi: str = ''
+
+
+@dataclass
+class Verdict:
+    decision: str  # 'save' | 'maybe' | 'skip'
+    confidence: str  # 'high' | 'medium' | 'low'
+    reason: str
+    backend: str = ''
+    model: str = ''
+    latency_s: float = 0.0
+
+
+# ---------- prompt construction ----------
+
+PROMPT_TEMPLATE = """You are a relevance filter for the academic paper library \
+of Osamu Miyawaki, a climate dynamics researcher. Your job is to decide whether \
+an incoming paper should be saved to his Bookends library.
+
+Read his research profile and durable preferences carefully, then decide.
+
+================================================================================
+RESEARCH PROFILE (auto-derived from his existing library):
+================================================================================
+{interests_md}
+
+================================================================================
+DURABLE PREFERENCES (hand-curated value judgments that always hold):
+================================================================================
+{context_md}
+
+================================================================================
+INCOMING PAPER:
+================================================================================
+Title:    {title}
+Authors:  {authors}
+Journal:  {journal}
+Abstract: {abstract}
+
+================================================================================
+DECISION RULES:
+================================================================================
+- save: Clear fit. Core topic; OR strong adjacent topic + theory hook; OR by \
+one of the inspiring authors in a relevant area; OR papers that advance \
+understanding/theory in any of his core or strong-adjacent areas.
+- maybe: Plausible fit but ambiguous. Borderline topic, weak theory hook, \
+weakly-relevant adjacent area, or unclear from the metadata alone.
+- skip: Clear poor fit. Off-topic, hyper-regional without broader dynamics, \
+pure phenomenology in non-core area, weakly-relevant adjacent without theory \
+hook, falls into "things to skip" lists.
+
+The `reason` field should be one or two short sentences naming the specific \
+signal that drove the decision (e.g. "Tropical convection theory by Romps; \
+core topic + admired author" or "Regional China hydrology study, no broader \
+mechanism").
+
+Output ONLY a JSON object matching this schema:
+  {{"decision": "save"|"maybe"|"skip", "confidence": "high"|"medium"|"low", \
+"reason": "..."}}
+
+No preamble. No commentary. No code fence."""
+
+
+_INTERESTS_CACHE: Optional[str] = None
+_CONTEXT_CACHE: Optional[str] = None
+
+
+def _load_profile() -> tuple[str, str]:
+    global _INTERESTS_CACHE, _CONTEXT_CACHE
+    if _INTERESTS_CACHE is None:
+        with open(INTERESTS_PATH) as f:
+            _INTERESTS_CACHE = f.read()
+    if _CONTEXT_CACHE is None:
+        with open(CONTEXT_PATH) as f:
+            _CONTEXT_CACHE = f.read()
+    return _INTERESTS_CACHE, _CONTEXT_CACHE
+
+
+def _recent_decisions_block(n: int = 12) -> str:
+    """Return a markdown block of recent user decisions (accept/reject) on
+    items the filter previously classified. Used as few-shot calibration so
+    the filter shifts toward the user's actual judgments over time.
+    """
+    try:
+        from decisions import load_recent_decisions
+    except Exception:
+        return ''
+    decs = load_recent_decisions(n)
+    if not decs:
+        return ''
+    lines = [
+        '',
+        '=' * 80,
+        'RECENT USER OVERRIDES (most recent first) — these are decisions the',
+        "user made on past filter verdicts. Use them to calibrate this call.",
+        '=' * 80,
+    ]
+    for d in decs:
+        lines.append(
+            f'- {d["doi"]}: filter said "{d.get("filter") or "(none)"}", '
+            f'user said "{d["user"]}". '
+            f'Title: {(d.get("title") or "")[:90]}'
+        )
+    return '\n'.join(lines)
+
+
+def build_prompt(meta: PaperMeta) -> str:
+    interests, context = _load_profile()
+    overrides = _recent_decisions_block()
+    return PROMPT_TEMPLATE.format(
+        interests_md=interests,
+        context_md=context + overrides,
+        title=meta.title or '(no title)',
+        authors=meta.authors or '(no authors)',
+        journal=meta.journal or '(unknown)',
+        abstract=meta.abstract or '(no abstract available)',
+    )
+
+
+# ---------- backends ----------
+
+def _parse_verdict_json(s: str) -> dict:
+    """Extract a JSON object from possibly-noisy LLM output."""
+    s = s.strip()
+    # Strip code fence if present.
+    if s.startswith('```'):
+        lines = s.split('\n')
+        if lines[0].startswith('```'):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == '```':
+            lines = lines[:-1]
+        s = '\n'.join(lines).strip()
+    # Find first {...} block.
+    m = re.search(r'\{.*\}', s, re.DOTALL)
+    if not m:
+        raise ValueError(f'No JSON object in output: {s[:200]!r}')
+    return json.loads(m.group(0))
+
+
+def classify_with_claude(prompt: str, model: str = 'haiku',
+                         timeout: int = 90) -> Verdict:
+    t0 = time.time()
+    schema_json = json.dumps(VERDICT_SCHEMA)
+    r = subprocess.run(
+        ['claude', '--print', '--model', model,
+         '--output-format', 'json',
+         '--json-schema', schema_json,
+         '--disallowedTools', 'Write', 'Edit', 'MultiEdit', 'Bash',
+         'Read', 'Glob', 'Grep'],
+        input=prompt, capture_output=True, text=True, timeout=timeout,
+    )
+    latency = time.time() - t0
+    if r.returncode != 0:
+        raise RuntimeError(f'claude failed: {r.stderr.strip()[:300]}')
+    # With --output-format json + --json-schema, claude returns a wrapper
+    # object whose `structured_output` field holds the schema-validated
+    # response. The `result` field is empty in that mode.
+    try:
+        wrapper = json.loads(r.stdout)
+        if isinstance(wrapper, dict) and 'structured_output' in wrapper:
+            data = wrapper['structured_output']
+        else:
+            text = wrapper.get('result', r.stdout) if isinstance(wrapper, dict) else r.stdout
+            data = _parse_verdict_json(text) if isinstance(text, str) else text
+    except json.JSONDecodeError:
+        data = _parse_verdict_json(r.stdout)
+    return Verdict(
+        decision=data['decision'], confidence=data['confidence'],
+        reason=data['reason'], backend='claude', model=model,
+        latency_s=round(latency, 2),
+    )
+
+
+def classify_with_gemini(prompt: str, model: Optional[str] = None,
+                         timeout: int = 240) -> Verdict:
+    t0 = time.time()
+    cmd = ['gemini', '--prompt', prompt,
+           '--output-format', 'json',
+           '--approval-mode', 'plan']  # plan = read-only
+    if model:
+        cmd += ['-m', model]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    latency = time.time() - t0
+    if r.returncode != 0:
+        raise RuntimeError(f'gemini failed: {r.stderr.strip()[:300]}')
+    # Gemini JSON wrapper varies by version; try to find the assistant text.
+    raw = r.stdout
+    text = raw
+    try:
+        wrapper = json.loads(raw)
+        if isinstance(wrapper, dict):
+            for k in ('response', 'result', 'text', 'content', 'output'):
+                v = wrapper.get(k)
+                if isinstance(v, str):
+                    text = v
+                    break
+                if isinstance(v, dict):
+                    text = json.dumps(v)
+                    break
+    except json.JSONDecodeError:
+        pass
+    data = _parse_verdict_json(text)
+    return Verdict(
+        decision=data['decision'], confidence=data['confidence'],
+        reason=data['reason'], backend='gemini',
+        model=model or 'default', latency_s=round(latency, 2),
+    )
+
+
+def classify_with_codex(prompt: str, model: Optional[str] = None,
+                        timeout: int = 120) -> Verdict:
+    t0 = time.time()
+    cmd = ['codex', 'exec', '--skip-git-repo-check',
+           '--sandbox', 'read-only',
+           '--dangerously-bypass-approvals-and-sandbox']
+    if model:
+        cmd += ['-m', model]
+    # Schema file
+    with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as f:
+        json.dump(VERDICT_SCHEMA, f)
+        schema_path = f.name
+    # Output last-message file
+    out_path = schema_path.replace('.json', '.out')
+    cmd += ['--output-schema', schema_path, '--output-last-message', out_path]
+    try:
+        r = subprocess.run(cmd, input=prompt, capture_output=True,
+                           text=True, timeout=timeout)
+    finally:
+        try:
+            os.unlink(schema_path)
+        except Exception:
+            pass
+    latency = time.time() - t0
+    if r.returncode != 0:
+        raise RuntimeError(f'codex failed: {r.stderr.strip()[:300]}')
+    try:
+        with open(out_path) as f:
+            text = f.read()
+        os.unlink(out_path)
+    except Exception:
+        text = r.stdout
+    data = _parse_verdict_json(text)
+    return Verdict(
+        decision=data['decision'], confidence=data['confidence'],
+        reason=data['reason'], backend='codex', model=model or 'default',
+        latency_s=round(latency, 2),
+    )
+
+
+# ---------- consensus reconciliation ----------
+
+_CONF_RANK = {'high': 3, 'medium': 2, 'low': 1}
+_DEC_RANK = {'save': 2, 'maybe': 1, 'skip': 0}
+
+
+def reconcile(*verdicts: Verdict) -> Verdict:
+    """Combine N backends' verdicts into a consensus decision.
+
+    Strategy:
+    - All agree: keep, confidence = best of inputs (independent agreement
+      strengthens).
+    - Majority (e.g. 2 of 3) agrees: take majority, confidence = medium
+      (one dissenting voice = mild caveat).
+    - No majority: take 'maybe' with confidence low (truly ambiguous).
+    - Special-case 2-input ties (save vs skip): demote to 'maybe' since there's
+      no tiebreaker.
+    """
+    if not verdicts:
+        raise ValueError('reconcile requires at least one verdict')
+    if len(verdicts) == 1:
+        return verdicts[0]
+
+    decisions = [v.decision for v in verdicts]
+    backend_tag = '+'.join(v.backend for v in verdicts)
+    model_tag = '+'.join(v.model for v in verdicts)
+    max_latency = round(max(v.latency_s for v in verdicts), 2)
+
+    # Tally votes.
+    counts: dict[str, int] = {}
+    for d in decisions:
+        counts[d] = counts.get(d, 0) + 1
+    top_count = max(counts.values())
+    winners = [d for d, c in counts.items() if c == top_count]
+
+    def _detail(prefix: str, conf: str, decision: str) -> str:
+        parts = [f'{v.backend}({v.decision},{v.confidence}): {v.reason}'
+                 for v in verdicts]
+        return f'{prefix} | ' + ' || '.join(parts)
+
+    if top_count == len(verdicts):
+        # Unanimous.
+        conf = max((v.confidence for v in verdicts),
+                   key=lambda c: _CONF_RANK[c])
+        return Verdict(decision=decisions[0], confidence=conf,
+                       reason=_detail('UNANIMOUS', conf, decisions[0]),
+                       backend=backend_tag, model=model_tag,
+                       latency_s=max_latency)
+
+    if len(winners) == 1:
+        # Majority.
+        winner = winners[0]
+        return Verdict(decision=winner, confidence='medium',
+                       reason=_detail(f'MAJORITY ({top_count}/{len(verdicts)})',
+                                      'medium', winner),
+                       backend=backend_tag, model=model_tag,
+                       latency_s=max_latency)
+
+    # Tie or full dispersion → defer to human via 'maybe'.
+    return Verdict(decision='maybe', confidence='low',
+                   reason=_detail(f'TIE/DISPUTED ({"-".join(sorted(winners))})',
+                                  'low', 'maybe'),
+                   backend=backend_tag, model=model_tag,
+                   latency_s=max_latency)
+
+
+# ---------- public API ----------
+
+_BACKEND_FNS = {
+    'claude': lambda p, m: classify_with_claude(p, model=m or 'haiku'),
+    'codex':  lambda p, m: classify_with_codex(p, model=m),
+    'gemini': lambda p, m: classify_with_gemini(p, model=m),
+}
+
+
+def classify_paper(meta: PaperMeta, backend: str = 'consensus',
+                   model: Optional[str] = None,
+                   parallel: bool = True) -> Verdict:
+    prompt = build_prompt(meta)
+    if backend in _BACKEND_FNS:
+        return _BACKEND_FNS[backend](prompt, model)
+    if backend == 'consensus':
+        # All three backends, parallel, then reconcile by majority vote.
+        if parallel:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=3) as ex:
+                futs = {b: ex.submit(fn, prompt, model)
+                        for b, fn in _BACKEND_FNS.items()}
+                verdicts = []
+                for b, fut in futs.items():
+                    try:
+                        verdicts.append(fut.result())
+                    except Exception as e:
+                        sys.stderr.write(f'WARN: {b} backend failed: {e}\n')
+        else:
+            verdicts = []
+            for b, fn in _BACKEND_FNS.items():
+                try:
+                    verdicts.append(fn(prompt, model))
+                except Exception as e:
+                    sys.stderr.write(f'WARN: {b} backend failed: {e}\n')
+        if not verdicts:
+            raise RuntimeError('all backends failed')
+        return reconcile(*verdicts)
+    raise ValueError(f'unknown backend {backend!r}')
+
+
+# ---------- CLI ----------
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--title', required=True)
+    ap.add_argument('--authors', default='')
+    ap.add_argument('--journal', default='')
+    ap.add_argument('--abstract', default='')
+    ap.add_argument('--doi', default='')
+    ap.add_argument('--backend',
+                    choices=['claude', 'codex', 'gemini', 'consensus', 'all'],
+                    default='consensus',
+                    help='consensus = run all three, reconcile via majority '
+                         'vote (default). all = run all three and print each '
+                         'verdict separately.')
+    ap.add_argument('--model', default=None)
+    args = ap.parse_args()
+    meta = PaperMeta(title=args.title, authors=args.authors,
+                     journal=args.journal, abstract=args.abstract,
+                     doi=args.doi)
+    if args.backend == 'all':
+        for b in ('claude', 'codex', 'gemini'):
+            try:
+                v = classify_paper(meta, backend=b, model=args.model)
+            except Exception as e:
+                print(f'{b}: ERROR {e}', file=sys.stderr)
+                continue
+            print(json.dumps(asdict(v), indent=2))
+    else:
+        try:
+            v = classify_paper(meta, backend=args.backend, model=args.model)
+        except Exception as e:
+            print(f'{args.backend}: ERROR {e}', file=sys.stderr)
+            sys.exit(1)
+        print(json.dumps(asdict(v), indent=2))
+
+
+if __name__ == '__main__':
+    main()
