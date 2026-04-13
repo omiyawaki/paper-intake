@@ -84,6 +84,34 @@ def _clean(s: str) -> str:
 # meeting programs, etc.). These are skipped entirely.
 _ABSTRACT_HOSTS = ('meetingorganizer.copernicus.org',)
 
+# Hosts known to serve non-publication content — personal websites, CVs,
+# student project pages, teaching materials, talk slides. Scholar
+# occasionally links here when authors host working papers or reports
+# that are not formal publications. Match on host suffix so any path
+# under these hosts is skipped.
+_NONPUB_HOSTS = (
+    'yilinwangplanets.com',  # student summer reports (Wordsworth lab)
+    # Add more as encountered. Keep authoritative in this file — personal
+    # hosts are not suitable for publishers.json because they do not have
+    # a DOI pattern to extract.
+)
+
+# Heuristics for institutional repository / university hosting. When a URL
+# doesn't match any publisher pattern AND the host looks like an IR, we
+# fall back to fetching the page and extracting DOI from the Highwire-style
+# `<meta name="citation_doi">` tag. Most IRs populate this.
+import re as _re
+_IR_HOST_RE = _re.compile(
+    r'(?:\.(?:ac\.uk|edu)$|'
+    r'repository\.|pure\.|eprints\.|centaur\.|orcid\.|figshare\.|'
+    r'openrepository\.|dspace\.)',
+    _re.IGNORECASE,
+)
+
+
+def is_ir_host(host: str) -> bool:
+    return bool(_IR_HOST_RE.search(host))
+
 # Hosts whose URLs point to preprints. We still ADD these to Bookends, but
 # tag them as preprints so the supersession logic can later replace them when
 # the journal version of the same paper appears.
@@ -95,12 +123,15 @@ _PREPRINT_HOSTS = (
 
 
 def classify(paper: Paper) -> str:
-    """Returns 'add_journal' | 'add_preprint' | 'abstract'.
+    """Returns 'add_journal' | 'add_preprint' | 'abstract' | 'nonpub'.
 
-    Both 'add_*' variants are processed by the worker; the distinction matters
-    only for downstream supersession logic.
+    'add_*' variants are processed by the worker (the distinction matters
+    only for downstream supersession logic). 'abstract' and 'nonpub' are
+    skipped cleanly — email is deleted without any Bookends action.
     """
     host = urllib.parse.urlparse(paper.publisher_url).netloc.lower()
+    if any(h in host for h in _NONPUB_HOSTS):
+        return 'nonpub'
     if any(h in host for h in _ABSTRACT_HOSTS):
         return 'abstract'
     if any(h in host for h in _PREPRINT_HOSTS):
@@ -211,6 +242,42 @@ def doi_from_crossref(title: str, surname: str = '',
         if _title_similar(title, cr_title):
             return item.get('DOI')
     return None
+
+
+_CITATION_DOI_RE = re.compile(
+    rb'<meta[^>]+name=["\']citation_doi["\'][^>]+content=["\']'
+    rb'([^"\']+)["\']',
+    re.IGNORECASE,
+)
+
+
+def doi_from_page(url: str, timeout: float = 10.0) -> Optional[str]:
+    """Fetch a page and extract the DOI from <meta name="citation_doi">.
+
+    Used as a fallback for institutional repositories and publisher pages
+    where we don't have a URL-pattern entry but the page includes the
+    Highwire-style citation_doi meta tag. Most IRs (CentAUR, dspace,
+    eprints, pure, figshare, etc.) populate this reliably.
+
+    Returns None on any network error or if the meta tag isn't present.
+    """
+    try:
+        req = urllib.request.Request(url, headers={
+            'User-Agent': ('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
+                           'AppleWebKit/605.1.15 (KHTML, like Gecko) '
+                           'Version/17.0 Safari/605.1.15'),
+            'Accept': 'text/html,application/xhtml+xml,*/*',
+        })
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            # 256 KB is plenty for <head> tags — stop there, don't spill on
+            # huge pages.
+            data = r.read(256_000)
+    except Exception:
+        return None
+    m = _CITATION_DOI_RE.search(data)
+    if not m:
+        return None
+    return m.group(1).decode('utf-8', 'replace').strip()
 
 
 def crossref_metadata(doi: str, timeout: float = 10.0) -> Optional[dict]:
@@ -339,10 +406,26 @@ def resolve_doi(paper: Paper, verify: bool = True) -> Resolution:
             res.verified = True
             res.reason = 'verify_skip per publishers.json'
         return res
-    # No URL pattern matched → breadcrumb, do not fall through to CrossRef.
-    # CrossRef fallback is only used when explicitly requested (see
-    # resolve_doi_with_crossref_fallback) because silent name-match can add
-    # the wrong paper to Bookends.
+
+    # Fallback: institutional-repository pages usually embed the DOI in a
+    # <meta name="citation_doi" content="10.xxxx/..."> tag. Try fetching
+    # the page when the host looks like an IR.
+    host = urllib.parse.urlparse(paper.publisher_url).netloc.lower()
+    if is_ir_host(host):
+        scraped = doi_from_page(paper.publisher_url)
+        if scraped:
+            res = Resolution(scraped, 'ir-meta-scrape')
+            if verify:
+                ok, cr_title = verify_doi(scraped, paper.title)
+                res.verified, res.crossref_title = ok, cr_title
+                if not ok:
+                    res.reason = f'crossref title mismatch: "{cr_title[:80]}"'
+            return res
+
+    # No URL pattern matched and no IR-fallback hit → breadcrumb, do not
+    # fall through to CrossRef. CrossRef fallback is only used when
+    # explicitly requested (see resolve_doi_with_crossref_fallback) because
+    # silent name-match can add the wrong paper to Bookends.
     return Resolution(None, 'unknown_publisher',
                       reason=f'no publishers.json entry matches {paper.publisher_url}')
 

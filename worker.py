@@ -492,7 +492,7 @@ def is_bogus_pages(pages: str) -> bool:
 @dataclass
 class PaperOutcome:
     paper: Paper
-    status: str  # 'added' | 'duplicate' | 'skipped_preprint' | 'skipped_abstract'
+    status: str  # 'added' | 'duplicate' | 'skipped_preprint' | 'skipped_abstract' | 'skipped_nonpub'
                  # | 'failed_unknown_publisher' | 'failed_verify' | 'failed_error'
     doi: Optional[str] = None
     method: str = ''
@@ -511,7 +511,8 @@ class EmailOutcome:
 
     @property
     def all_clean(self) -> bool:
-        clean = {'added', 'duplicate', 'skipped_preprint', 'skipped_abstract'}
+        clean = {'added', 'duplicate', 'skipped_preprint',
+                 'skipped_abstract', 'skipped_nonpub'}
         return bool(self.paper_outcomes) and all(
             o.status in clean for o in self.paper_outcomes
         )
@@ -536,6 +537,10 @@ def _process_paper(paper: Paper, already_added_dois: set[str],
     cls = classify(paper)
     if cls == 'abstract':
         return PaperOutcome(paper, 'skipped_abstract')
+    if cls == 'nonpub':
+        log(f'SKIPPED (non-publication): {paper.publisher_url}')
+        return PaperOutcome(paper, 'skipped_nonpub',
+                            detail=paper.publisher_url)
     # cls is 'add_journal' or 'add_preprint' — both flow through processing.
     # The distinction matters only for downstream supersession logic, which
     # uses the resolved DOI prefix rather than the URL host.
