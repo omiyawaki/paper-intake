@@ -860,11 +860,11 @@ def run_eml(eml_path: str, dry_run: bool):
 
 
 def run_scan(dry_run: bool):
-    """Pull unread Scholar alerts via IMAP, route each through the intake
-    pipeline, and delete handled messages on the server. No dependency on
-    Mail.app or AppleScript.
+    """Pull Scholar alerts via IMAP from INBOX + Junk, route each through
+    the intake pipeline, and move handled messages to the iCloud Deleted
+    Messages folder on the server. No dependency on Mail.app or AppleScript.
     """
-    from mail_imap import fetch_unread_scholar_alerts, move_many_to_trash
+    from mail_imap import fetch_unread_scholar_alerts, move_messages_to_trash
 
     try:
         messages = fetch_unread_scholar_alerts()
@@ -873,10 +873,12 @@ def run_scan(dry_run: bool):
         print(f'IMAP scan failed: {e}', file=sys.stderr)
         return
 
-    log(f'SCAN: {len(messages)} unread Scholar alerts via IMAP')
+    log(f'SCAN: {len(messages)} Scholar alerts via IMAP '
+        f'({sum(1 for m in messages if m.source_folder != "INBOX")} '
+        f'in non-INBOX folders)')
     added_dois: set[str] = set()
     outcomes = []
-    clean_uids: list[bytes] = []
+    clean_messages = []  # full ImapMessage objects, source_folder preserved
     fetcher = None if dry_run else PdfFetcher()
     try:
         for m in messages:
@@ -888,7 +890,7 @@ def run_scan(dry_run: bool):
                 outcome.message_id = m.message_id
                 outcomes.append(outcome)
                 if outcome.all_clean and not dry_run:
-                    clean_uids.append(m.uid)
+                    clean_messages.append(m)
                 elif not outcome.all_clean:
                     _write_failure(outcome)
             finally:
@@ -897,11 +899,11 @@ def run_scan(dry_run: bool):
         if fetcher:
             fetcher.close()
 
-    if clean_uids:
+    if clean_messages:
         try:
-            n = move_many_to_trash(clean_uids)
-            log(f'IMAP TRASH: moved {n}/{len(clean_uids)} handled messages '
-                f'to Deleted Messages')
+            n = move_messages_to_trash(clean_messages)
+            log(f'IMAP TRASH: moved {n}/{len(clean_messages)} handled '
+                f'messages to Deleted Messages')
         except Exception as e:
             log(f'WARN: IMAP trash move failed: {e}')
 

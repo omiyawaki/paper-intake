@@ -33,6 +33,9 @@ IMAP_HOST = 'imap.mail.me.com'
 IMAP_PORT = 993
 IMAP_USER = 'omiyawaki@icloud.com'
 TRASH_FOLDER = 'Deleted Messages'  # iCloud's IMAP trash mailbox name
+# Folders to scan for Scholar alerts. Some alerts get filed to Junk by
+# iCloud's spam filter; we treat them the same as INBOX alerts.
+SCAN_FOLDERS = ('INBOX', 'Junk')
 
 KEYCHAIN_SERVICE = 'paper_intake.imap'
 SCHOLAR_SENDER = 'scholaralerts-noreply@google.com'
@@ -84,7 +87,8 @@ def imap_connect() -> Iterator[imaplib.IMAP4_SSL]:
 
 @dataclass
 class ImapMessage:
-    uid: bytes                 # IMAP UID, stable within the mailbox
+    uid: bytes                 # IMAP UID, stable within source_folder only
+    source_folder: str         # which mailbox this message lives in
     message_id: str            # RFC 822 Message-Id header (cross-store stable)
     subject: str
     source: str                # full RFC 822 text
@@ -107,15 +111,14 @@ def _imap_search_from(conn: imaplib.IMAP4_SSL, sender: str) -> list[bytes]:
     return data[0].split()
 
 
-def _fetch_one(conn: imaplib.IMAP4_SSL, uid: bytes) -> Optional[ImapMessage]:
+def _fetch_one(conn: imaplib.IMAP4_SSL, uid: bytes,
+               source_folder: str) -> Optional[ImapMessage]:
     # BODY.PEEK[] is the modern alternative to RFC822 and is more reliable
     # on some servers (notably iCloud, which returns an empty FETCH response
     # for plain RFC822 in some configurations). PEEK avoids setting \\Seen.
     typ, data = conn.uid('FETCH', uid, '(BODY.PEEK[])')
     if typ != 'OK' or not data or data[0] is None:
         return None
-    # data[0] is a (info, body) tuple for the first item; downstream tuples
-    # may include flags / dividers.
     body_bytes = None
     for item in data:
         if isinstance(item, tuple) and len(item) >= 2:
@@ -123,36 +126,44 @@ def _fetch_one(conn: imaplib.IMAP4_SSL, uid: bytes) -> Optional[ImapMessage]:
             break
     if not body_bytes:
         return None
-    # Parse headers we need
     msg = email.message_from_bytes(body_bytes, policy=policy.default)
-    source = body_bytes.decode('utf-8', errors='replace')
     return ImapMessage(
         uid=uid,
+        source_folder=source_folder,
         message_id=(msg.get('Message-Id') or '').strip().strip('<>').strip(),
         subject=(msg.get('Subject') or '').strip(),
-        source=source,
+        source=body_bytes.decode('utf-8', errors='replace'),
     )
 
 
-def fetch_unread_scholar_alerts() -> list[ImapMessage]:
-    """Return every Scholar alert currently in the iCloud INBOX.
+def _quote_folder(name: str) -> str:
+    """Wire-quote a mailbox name. iCloud rejects unquoted names with
+    spaces (e.g. 'Deleted Messages') with BAD Parse Error."""
+    return f'"{name}"'
 
-    'unread' in the function name is a vestige — we no longer filter on
-    \\Seen, since the canonical 'unhandled' signal is INBOX presence
-    (handled messages get moved to Deleted Messages by run_scan).
-    Each result carries both the IMAP UID (for deletion) and the
-    RFC 822 Message-Id (for cross-tool correlation).
+
+def fetch_unread_scholar_alerts() -> list[ImapMessage]:
+    """Return every Scholar alert currently in any scanned folder.
+
+    Scans both INBOX and Junk — iCloud's spam filter sometimes drops
+    Scholar alerts into Junk. The canonical 'unhandled' signal is
+    presence in one of these folders (handled messages get MOVE'd to
+    Deleted Messages by run_scan).
+
+    Each result carries source_folder so we can re-select the right
+    mailbox before deleting.
     """
     out: list[ImapMessage] = []
     with imap_connect() as conn:
-        typ, _ = conn.select('INBOX')
-        if typ != 'OK':
-            raise RuntimeError('IMAP SELECT INBOX failed')
-        uids = _imap_search_from(conn, SCHOLAR_SENDER)
-        for uid in uids:
-            m = _fetch_one(conn, uid)
-            if m:
-                out.append(m)
+        for folder in SCAN_FOLDERS:
+            typ, _ = conn.select(_quote_folder(folder))
+            if typ != 'OK':
+                # Folder doesn't exist on this account — silently skip.
+                continue
+            for uid in _imap_search_from(conn, SCHOLAR_SENDER):
+                m = _fetch_one(conn, uid, source_folder=folder)
+                if m:
+                    out.append(m)
     return out
 
 
@@ -164,19 +175,15 @@ def _move_uid_set(conn: imaplib.IMAP4_SSL, uid_set: bytes) -> bool:
     Tries IMAP MOVE (RFC 6851) first. Falls back to COPY + STORE \\Deleted
     + EXPUNGE for servers that don't advertise MOVE. iCloud is in the
     fallback bucket as of late 2025.
-
-    Mailbox names with spaces (like 'Deleted Messages') MUST be wire-quoted
-    or the server returns BAD Parse Error. Python's imaplib doesn't do
-    this automatically.
     """
-    quoted_folder = f'"{TRASH_FOLDER}"'
+    quoted_folder = _quote_folder(TRASH_FOLDER)
     try:
         typ, _ = conn.uid('MOVE', uid_set, quoted_folder)
         if typ == 'OK':
             return True
     except imaplib.IMAP4.error:
         pass  # MOVE not supported; fall through
-    # Fallback path
+    # COPY + flag + EXPUNGE fallback
     try:
         typ, _ = conn.uid('COPY', uid_set, quoted_folder)
     except imaplib.IMAP4.error:
@@ -186,36 +193,51 @@ def _move_uid_set(conn: imaplib.IMAP4_SSL, uid_set: bytes) -> bool:
     typ, _ = conn.uid('STORE', uid_set, '+FLAGS', r'(\Deleted)')
     if typ != 'OK':
         return False
-    # UID EXPUNGE only removes the specific UIDs, not all flagged-deleted
-    # messages. Requires UIDPLUS (iCloud has it).
     try:
         typ, _ = conn.uid('EXPUNGE', uid_set)
     except imaplib.IMAP4.error:
-        # Server may not support UID EXPUNGE; fall back to plain EXPUNGE
         typ, _ = conn.expunge()
     return typ == 'OK'
 
 
-def move_to_trash(uid: bytes) -> bool:
-    """Move a single message to the iCloud Deleted Messages mailbox."""
+def move_messages_to_trash(messages: list[ImapMessage]) -> int:
+    """Move a heterogeneous batch of messages (potentially from multiple
+    source folders) to TRASH_FOLDER. Returns count moved successfully.
+
+    Groups by source_folder so we re-select once per folder rather than
+    once per message.
+    """
+    if not messages:
+        return 0
+    by_folder: dict[str, list[bytes]] = {}
+    for m in messages:
+        by_folder.setdefault(m.source_folder, []).append(m.uid)
+    moved = 0
     with imap_connect() as conn:
-        typ, _ = conn.select('INBOX')
-        if typ != 'OK':
-            return False
-        return _move_uid_set(conn, uid)
+        for folder, uids in by_folder.items():
+            typ, _ = conn.select(_quote_folder(folder))
+            if typ != 'OK':
+                continue
+            uid_set = b','.join(uids)
+            if _move_uid_set(conn, uid_set):
+                moved += len(uids)
+    return moved
 
 
+# Legacy aliases — kept for backwards compatibility with anything that
+# imports the old names. Prefer move_messages_to_trash for new code.
 def move_many_to_trash(uids: list[bytes]) -> int:
-    """Move multiple messages in a single IMAP session. Returns count moved."""
+    """Deprecated: assumes all UIDs are in INBOX."""
     if not uids:
         return 0
-    with imap_connect() as conn:
-        typ, _ = conn.select('INBOX')
-        if typ != 'OK':
-            return 0
-        uid_set = b','.join(uids)
-        ok = _move_uid_set(conn, uid_set)
-    return len(uids) if ok else 0
+    fakes = [ImapMessage(uid=u, source_folder='INBOX', message_id='',
+                         subject='', source='') for u in uids]
+    return move_messages_to_trash(fakes)
+
+
+def move_to_trash(uid: bytes) -> bool:
+    """Deprecated: assumes UID is in INBOX."""
+    return move_many_to_trash([uid]) == 1
 
 
 # ---------- CLI (smoke test) ----------

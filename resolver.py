@@ -133,9 +133,18 @@ def classify(paper: Paper) -> str:
     'add_*' variants are processed by the worker (the distinction matters
     only for downstream supersession logic). 'abstract' and 'nonpub' are
     skipped cleanly — email is deleted without any Bookends action.
+
+    Institutional repositories are classified as 'nonpub' because they're
+    not the canonical publication: the same paper will normally come
+    through as a separate Scholar alert from the journal itself when it
+    appears there. Filtering out IR alerts at the source avoids the
+    review queue clutter and the dead-end retries on IR pages that
+    don't have a DOI yet.
     """
     host = urllib.parse.urlparse(paper.publisher_url).netloc.lower()
     if any(h in host for h in _NONPUB_HOSTS):
+        return 'nonpub'
+    if is_ir_host(host):
         return 'nonpub'
     if any(h in host for h in _ABSTRACT_HOSTS):
         return 'abstract'
@@ -412,25 +421,10 @@ def resolve_doi(paper: Paper, verify: bool = True) -> Resolution:
             res.reason = 'verify_skip per publishers.json'
         return res
 
-    # Fallback: institutional-repository pages usually embed the DOI in a
-    # <meta name="citation_doi" content="10.xxxx/..."> tag. Try fetching
-    # the page when the host looks like an IR.
-    host = urllib.parse.urlparse(paper.publisher_url).netloc.lower()
-    if is_ir_host(host):
-        scraped = doi_from_page(paper.publisher_url)
-        if scraped:
-            res = Resolution(scraped, 'ir-meta-scrape')
-            if verify:
-                ok, cr_title = verify_doi(scraped, paper.title)
-                res.verified, res.crossref_title = ok, cr_title
-                if not ok:
-                    res.reason = f'crossref title mismatch: "{cr_title[:80]}"'
-            return res
-
-    # No URL pattern matched and no IR-fallback hit → breadcrumb, do not
-    # fall through to CrossRef. CrossRef fallback is only used when
-    # explicitly requested (see resolve_doi_with_crossref_fallback) because
-    # silent name-match can add the wrong paper to Bookends.
+    # No URL pattern matched. (IR-meta-scrape fallback removed: IR-hosted
+    # alerts are now classified as 'nonpub' upstream and never reach this
+    # code path.) Breadcrumb and exit; do not fall through to a CrossRef
+    # title-search since silent name-match can add the wrong paper.
     return Resolution(None, 'unknown_publisher',
                       reason=f'no publishers.json entry matches {paper.publisher_url}')
 
