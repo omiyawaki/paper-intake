@@ -479,11 +479,25 @@ def bookends_delete(pub_id: str):
 
 
 def is_bogus_pages(pages: str) -> bool:
-    """Strip rule: purely numeric AND <= 3 digits. Catches '0', '1', '99'.
-    Preserves 4+ digit values (might be numeric article IDs like Nature Comms),
-    and anything with a hyphen or letter (real ranges or article IDs)."""
+    """Return True if `pages` should be stripped.
+
+    Stripped:
+      - purely numeric and ≤ 3 digits ('0', '1', '99')
+      - arxiv-id-shaped (YYMM.NNNNN, optional vN suffix). Bookends'
+        arxiv-API import path stuffs the arxiv ID into the pages field;
+        pages don't apply to preprints.
+
+    Preserved (treated as legitimate identifiers):
+      - hyphenated ranges ('123-145')
+      - 4+ digit numeric IDs (e.g. Nature Comms numeric article IDs)
+      - alphanumeric article IDs ('e2024GL104000')
+    """
     s = pages.strip()
-    return bool(re.fullmatch(r'\d{1,3}', s))
+    if re.fullmatch(r'\d{1,3}', s):
+        return True
+    if re.fullmatch(r'\d{4}\.\d{4,5}(v\d+)?', s):  # arxiv id
+        return True
+    return False
 
 
 # ---------- per-email processing ----------
@@ -528,6 +542,85 @@ def process_eml(eml_path: str, already_added_dois: set[str],
         po = _process_paper(paper, already_added_dois, dry_run, fetcher)
         outcome.paper_outcomes.append(po)
     return outcome
+
+
+def _heal_existing_entry(pub_id: str, doi: str, paper: Paper,
+                         fetcher: Optional[PdfFetcher], dry_run: bool,
+                        ) -> tuple[Optional[str], list]:
+    """Apply our cleanup standards to an existing (duplicate) Bookends entry.
+
+    Specifically:
+      - Clear abstract if non-empty
+      - Strip bogus pages (single-int) if applicable
+      - Backfill PDF if attachment is empty
+
+    Always live-checks the entry against Bookends — never trusts a stale
+    bibmatch index. Returns (pdf_filename_if_attached, pdf_candidates_tried)
+    so the caller can surface the backfill in the per-paper outcome.
+
+    Why this exists: standards (no abstract, no bogus pages, PDF attached)
+    are applied at first-add only. Without this self-heal step, any entry
+    that pre-dates our standards — older library entries, manual adds,
+    transient failures, arxiv quick_add quirks — never gets cleaned up.
+    Running it on every duplicate re-encounter trickles fixes in as
+    Scholar alerts re-surface old entries.
+    """
+    if dry_run:
+        return None, []
+    # Live state — bibmatch index can be stale.
+    try:
+        att = _osa(
+            f'tell application "Bookends" to tell front library window '
+            f'to attachments of (first publication item whose id is {pub_id})'
+        ).strip()
+        abs_text = _osa(
+            f'tell application "Bookends" to tell front library window '
+            f'to abstract of (first publication item whose id is {pub_id})'
+        )
+        pages = bookends_get_pages(pub_id)
+    except Exception as e:
+        log(f'WARN: heal live-check failed for {pub_id}: {e}')
+        return None, []
+
+    # Field cleanup (abstract + pages) — same rule as first-add path.
+    clear_pages = is_bogus_pages(pages)
+    if abs_text or clear_pages:
+        try:
+            bookends_clear_fields(pub_id,
+                                  clear_abstract=bool(abs_text),
+                                  clear_pages=clear_pages)
+            actions = []
+            if abs_text:
+                actions.append('abstract')
+            if clear_pages:
+                actions.append(f'pages="{pages}"')
+            log(f'HEALED fields for {doi} (id={pub_id}): cleared {", ".join(actions)}')
+        except Exception as e:
+            log(f'WARN: heal field-clear failed for {doi}: {e}')
+
+    # PDF backfill if missing
+    if att:
+        return None, []
+    title = ''
+    try:
+        title = bookends_get_title(pub_id) or paper.title
+    except Exception:
+        title = paper.title
+    try:
+        pf = fetch_pdf(doi, paper.publisher_url, title, fetcher=fetcher)
+    except Exception as e:
+        log(f'WARN: heal PDF fetch raised for {doi}: {e}')
+        return None, []
+    if pf.filename:
+        try:
+            bookends_set_attachment(pub_id, pf.filename)
+            log(f'PDF BACKFILLED for {doi}: "{pf.filename}" via {pf.candidate_label}')
+            return pf.filename, pf.tried
+        except Exception as e:
+            log(f'WARN: heal set-attachment failed for {doi}: {e}')
+    else:
+        log(f'PDF backfill skipped for {doi}: tried={pf.tried} ({pf.reason})')
+    return None, pf.tried
 
 
 def _process_paper(paper: Paper, already_added_dois: set[str],
@@ -576,8 +669,13 @@ def _process_paper(paper: Paper, already_added_dois: set[str],
                 eid = entry.get('id', '')
                 cid = eid.split(':', 1)[1] if ':' in eid else eid
                 log(f'DUPLICATE in Bookends: {doi} (id={cid}, found via bibmatch index)')
+                # Self-heal: clear abstract, strip bogus pages, backfill PDF
+                pdf_filename, pdf_tried = _heal_existing_entry(
+                    cid, doi, paper, fetcher, dry_run)
                 return PaperOutcome(paper, 'duplicate', doi=doi,
-                                    method='bibmatch')
+                                    method='bibmatch',
+                                    pdf_filename=pdf_filename,
+                                    pdf_tried=pdf_tried)
 
     if dry_run:
         already_added_dois.add(doi_lc)
@@ -599,7 +697,11 @@ def _process_paper(paper: Paper, already_added_dois: set[str],
     if not was_added:
         already_added_dois.add(doi_lc)
         log(f'DUPLICATE in Bookends: {doi} (id={pub_id})')
-        return PaperOutcome(paper, 'duplicate', doi=doi, method='bookends')
+        # Self-heal: clear abstract, strip bogus pages, backfill PDF
+        pdf_filename, pdf_tried = _heal_existing_entry(
+            pub_id, doi, paper, fetcher, dry_run)
+        return PaperOutcome(paper, 'duplicate', doi=doi, method='bookends',
+                            pdf_filename=pdf_filename, pdf_tried=pdf_tried)
 
     try:
         pages = bookends_get_pages(pub_id)
