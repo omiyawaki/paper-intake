@@ -488,7 +488,7 @@ def _suggest_pattern(url: str) -> tuple[Optional[str], Optional[str]]:
 def _build_prompt(paper: Paper, host: str, suggested_pattern: Optional[str],
                   suggested_template: Optional[str]) -> str:
     return f"""I'm extending the paper_intake tool at \
-`~/Documents/Work/tools/paper_intake/` to handle a new publisher it hasn't \
+`~/tools/paper_intake/` to handle a new publisher it hasn't \
 seen before.
 
 Please:

@@ -17,7 +17,7 @@
     <key>ProgramArguments</key>
     <array>
         <string>/usr/bin/python3</string>
-        <string>/Users/miyawaki/Documents/Work/tools/paper_intake/custom_poller.py</string>
+        <string>/Users/miyawaki/tools/paper_intake/custom_poller.py</string>
         <string>--tick</string>
         <string>--max-feeds</string>
         <string>2</string>
@@ -40,12 +40,12 @@
     </dict>
 
     <key>WorkingDirectory</key>
-    <string>/Users/miyawaki/Documents/Work/tools/paper_intake</string>
+    <string>/Users/miyawaki/tools/paper_intake</string>
 
     <key>StandardOutPath</key>
-    <string>/Users/miyawaki/Documents/Work/tools/paper_intake/launchd.out.log</string>
+    <string>/Users/miyawaki/tools/paper_intake/launchd.out.log</string>
     <key>StandardErrorPath</key>
-    <string>/Users/miyawaki/Documents/Work/tools/paper_intake/launchd.err.log</string>
+    <string>/Users/miyawaki/tools/paper_intake/launchd.err.log</string>
 
     <key>KeepAlive</key>
     <false/>

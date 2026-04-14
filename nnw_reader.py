@@ -295,7 +295,7 @@ def route_maybe(art: NNWArticle, meta: PaperMeta, verdict: Verdict):
         f'- **Journal**: {meta.journal}\n'
         f'- **Verdict**: maybe ({verdict.confidence}) — {ts}\n'
         f'- **Reasoning**: {verdict.reason}\n'
-        f'\nTo accept: `python3 ~/Documents/Work/tools/paper_intake/worker.py '
+        f'\nTo accept: `python3 ~/tools/paper_intake/worker.py '
         f'--add "{meta.doi}"`\n'
     )
     with open(REVIEW_QUEUE_PATH, 'a') as f:

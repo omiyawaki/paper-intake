@@ -9,7 +9,7 @@ Two intake sources, one downstream pipeline:
 ## Files
 
 ```
-~/Documents/Work/tools/paper_intake/
+~/tools/paper_intake/
   resolver.py              DOI extraction; data-driven via publishers.json
   pdf_fetch.py             PDF acquisition via headless Chromium (Playwright)
   worker.py                core add pipeline (--eml / --message-id / --scan / --add)
@@ -49,7 +49,7 @@ A launchd agent at `~/Library/LaunchAgents/com.miyawaki.paperintake.plist` runs 
 
 ```bash
 # Force a scan now (e.g., after editing interests files)
-python3 ~/Documents/Work/tools/paper_intake/nnw_reader.py --scan
+python3 ~/tools/paper_intake/nnw_reader.py --scan
 
 # Stop or restart the polling agent
 launchctl unload ~/Library/LaunchAgents/com.miyawaki.paperintake.plist
@@ -60,12 +60,12 @@ launchctl load -w ~/Library/LaunchAgents/com.miyawaki.paperintake.plist
 
 When you accept a `maybe` (via `worker.py --add <doi>`), the worker writes the override to `decisions.jsonl`. To explicitly reject:
 ```bash
-python3 ~/Documents/Work/tools/paper_intake/decisions.py reject <doi>
-python3 ~/Documents/Work/tools/paper_intake/decisions.py show -n 20
+python3 ~/tools/paper_intake/decisions.py reject <doi>
+python3 ~/tools/paper_intake/decisions.py show -n 20
 ```
 The relevance filter reads the most recent ~12 decisions on every call as few-shot calibration. To regenerate the topic profile after substantial library growth:
 ```bash
-python3 ~/Documents/Work/tools/paper_intake/build_interests.py --bootstrap 3
+python3 ~/tools/paper_intake/build_interests.py --bootstrap 3
 ```
 `interests_context.md` is hand-curated and never auto-regenerated.
 
@@ -88,7 +88,7 @@ Scholar alert intake polls iCloud directly via IMAP. Mail.app does not need to b
    ```
 3. Verify auth:
    ```bash
-   python3 ~/Documents/Work/tools/paper_intake/mail_imap.py --test-auth
+   python3 ~/tools/paper_intake/mail_imap.py --test-auth
    ```
 
 The launchd polling job runs `worker.py --scan` (via `custom_poller.py --tick`) every 5 minutes — same cadence as RSS. Scholar alerts arriving in iCloud are pulled, classified, and the Bookends pipeline runs. Successful messages are moved to the iCloud Deleted Messages folder; failures stay in INBOX for re-attempt on the next tick.
@@ -101,16 +101,16 @@ The launchd job ticks every 5 minutes and handles both RSS and Scholar alerts. W
 
 ### Manual catch-up of Scholar alerts
 ```bash
-python3 ~/Documents/Work/tools/paper_intake/worker.py --scan
+python3 ~/tools/paper_intake/worker.py --scan
 ```
 Add `--dry-run` to preview.
 
 ### Add one paper directly by DOI / arXiv ID / URL
 
 ```bash
-python3 ~/Documents/Work/tools/paper_intake/worker.py --add "10.1175/JCLI-D-25-0001.1"
-python3 ~/Documents/Work/tools/paper_intake/worker.py --add "arXiv:2401.12345"
-python3 ~/Documents/Work/tools/paper_intake/worker.py --add "https://doi.org/10.1038/s41586-023-06185-3"
+python3 ~/tools/paper_intake/worker.py --add "10.1175/JCLI-D-25-0001.1"
+python3 ~/tools/paper_intake/worker.py --add "arXiv:2401.12345"
+python3 ~/tools/paper_intake/worker.py --add "https://doi.org/10.1038/s41586-023-06185-3"
 ```
 
 Goes through the same pipeline as the email-triggered flow: dedup, quick-add, field cleanup, PDF fetch, supersession check, bibmatch sync. There's also a Claude Code skill at `~/.claude/skills/add-paper/` so any session can invoke this when the user asks naturally ("add this paper to my library").
@@ -118,7 +118,7 @@ Goes through the same pipeline as the email-triggered flow: dedup, quick-add, fi
 ### Process a saved .eml (no Mail interaction, good for tests)
 
 ```bash
-python3 ~/Documents/Work/tools/paper_intake/worker.py --eml fixtures/01.eml --dry-run
+python3 ~/tools/paper_intake/worker.py --eml fixtures/01.eml --dry-run
 ```
 
 ## What happens to each email

@@ -56,8 +56,8 @@ install/
 ## Install on a new machine
 
 ```bash
-git clone <repo> ~/Documents/Work/tools/paper_intake
-cd ~/Documents/Work/tools/paper_intake
+git clone <repo> ~/tools/paper_intake
+cd ~/tools/paper_intake
 pip3 install playwright
 /usr/bin/python3 -m playwright install chromium
 ./install/install.sh
