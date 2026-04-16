@@ -96,6 +96,8 @@ _ABSTRACT_HOSTS = ('meetingorganizer.copernicus.org',)
 # under these hosts is skipped.
 _NONPUB_HOSTS = (
     'yilinwangplanets.com',  # student summer reports (Wordsworth lab)
+    'patents.google.com',    # patents — not academic publications
+    'researchsquare.com',    # noisy preprint server; skip outright
     # Add more as encountered. Keep authoritative in this file — personal
     # hosts are not suitable for publishers.json because they do not have
     # a DOI pattern to extract.
@@ -121,7 +123,7 @@ def is_ir_host(host: str) -> bool:
 # tag them as preprints so the supersession logic can later replace them when
 # the journal version of the same paper appears.
 _PREPRINT_HOSTS = (
-    'egusphere.copernicus.org', 'researchsquare.com', 'arxiv.org',
+    'egusphere.copernicus.org', 'arxiv.org',
     'biorxiv.org', 'medrxiv.org', 'ssrn.com', 'papers.ssrn.com',
     'chemrxiv.org', 'osf.io', 'preprints.org', 'essopenarchive.org',
 )
