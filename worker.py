@@ -186,7 +186,16 @@ def bookends_quick_add(doi: str, title: str) -> tuple[Optional[str], bool]:
     arxiv_match = re.match(r'10\.48550/arXiv\.(.+)$', doi, re.IGNORECASE)
     add_token = f'arXiv:{arxiv_match.group(1)}' if arxiv_match else doi
     script = f'tell application "Bookends" to quick add {{"{add_token}"}}'
-    _osa(script)
+    try:
+        _osa(script)
+    except RuntimeError:
+        # AppleEvent timeout (-1712): Bookends may have created the entry
+        # before the timeout. Check before propagating the error — otherwise
+        # the caller retries quick_add next tick, creating duplicates.
+        post_id = bookends_find_by_title_and_doi(title, doi)
+        if post_id is not None:
+            return post_id, True
+        raise
 
     # Standard post-add lookup
     post_id = bookends_find_by_title_and_doi(title, doi)
