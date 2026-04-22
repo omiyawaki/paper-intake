@@ -1,0 +1,146 @@
+"""Integration tests for glean_backend.py.
+
+These tests talk to the real glean CLI via subprocess, but against a
+throwaway library+index pair at tmp paths, not the user's ~/Documents/glean.
+Run with:  python -m pytest test_glean_backend.py -q
+
+Requires pytest (available in glean's venv at ~/tools/glean/.venv/bin/pytest).
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+import glean_backend as gb
+
+
+GLEAN_REPO = Path.home() / "tools" / "glean"
+FIXTURES = GLEAN_REPO / "tests" / "fixtures" / "library"
+
+
+@pytest.fixture
+def tmp_library(tmp_path, monkeypatch):
+    """Build a fresh library from glean's fixture YAMLs + a populated SQLite index."""
+    lib_root = tmp_path / "lib"
+    shutil.copytree(FIXTURES, lib_root)
+    idx_path = tmp_path / "index.sqlite"
+    monkeypatch.setenv("GLEAN_LIBRARY", str(lib_root))
+    monkeypatch.setenv("GLEAN_INDEX", str(idx_path))
+    monkeypatch.setattr(gb, "GLEAN_LIBRARY", lib_root)
+    monkeypatch.setattr(gb, "GLEAN_INDEX", idx_path)
+    # Build the index.
+    subprocess.run(gb._CLI + ["reindex", "--force"], check=True, env=os.environ.copy())
+    return lib_root
+
+
+def test_get_doi(tmp_library):
+    assert gb.glean_get_doi("Miyawaki2024Attention") == "10.1175/JCLI-D-23-0456.1"
+    assert gb.glean_get_doi("NoSuchKey") == ""
+
+
+def test_get_title(tmp_library):
+    assert gb.glean_get_title("Thuburn1997Gcm") == ""  # no such fixture; sanity for missing
+    assert gb.glean_get_title("Miyawaki2024Attention") == "Attention and convection"
+
+
+def test_get_full_metadata(tmp_library):
+    m = gb.glean_get_full_metadata("Miyawaki2024Attention")
+    assert m["doi"] == "10.1175/JCLI-D-23-0456.1"
+    assert m["journal"] == "Journal of Climate"
+    assert m["keywords"] == ["attention", "convection", "transformers"]
+
+
+def test_get_pages_and_url(tmp_library):
+    assert gb.glean_get_pages("Miyawaki2024Attention") == "1234-1245"
+
+
+def test_get_minimal_bulk(tmp_library):
+    rows = gb.glean_get_minimal_bulk([
+        "Miyawaki2024Attention", "Arakawa1974Schubert", "NoSuchKey",
+    ])
+    by_id = {r["id"]: r for r in rows}
+    assert set(by_id) == {"Miyawaki2024Attention", "Arakawa1974Schubert"}
+    assert by_id["Arakawa1974Schubert"]["year"] == 1974
+    assert "Arakawa" in by_id["Arakawa1974Schubert"]["authors"]
+
+
+def test_find_by_title_and_doi(tmp_library):
+    assert gb.glean_find_by_title_and_doi(
+        "Attention and convection", "10.1175/JCLI-D-23-0456.1"
+    ) == "Miyawaki2024Attention"
+    assert gb.glean_find_by_title_and_doi("irrelevant", "10.9999/none") is None
+
+
+def test_find_by_title_only(tmp_library):
+    hits = gb.glean_find_by_title_only("attention convection")
+    assert "Miyawaki2024Attention" in hits
+
+
+def test_search_by_authors(tmp_library):
+    hits = set(gb.glean_search_by_authors({"Miyawaki"}))
+    assert "Miyawaki2024Attention" in hits
+    assert "Miyawaki2023Transformer" in hits
+
+
+def test_search_by_authors_excludes(tmp_library):
+    hits = set(gb.glean_search_by_authors({"Miyawaki"},
+                                          exclude_id="Miyawaki2024Attention"))
+    assert "Miyawaki2024Attention" not in hits
+    assert "Miyawaki2023Transformer" in hits
+
+
+def test_set_doi(tmp_library):
+    assert gb.glean_set_doi("Vallis2019AOFD", "10.1017/CBO9780511790447")
+    assert gb.glean_get_doi("Vallis2019AOFD") == "10.1017/CBO9780511790447"
+
+
+def test_clear_fields(tmp_library):
+    # Miyawaki2024Attention has an abstract and pages. Clear both.
+    assert gb.glean_clear_fields("Miyawaki2024Attention",
+                                  clear_abstract=True, clear_pages=True)
+    m = gb.glean_get_full_metadata("Miyawaki2024Attention")
+    assert m.get("abstract") is None
+    assert m.get("pages") is None
+
+
+def test_overwrite_metadata(tmp_library):
+    ok = gb.glean_overwrite_metadata(
+        "Arakawa1974Schubert",
+        src={"journal": "J. Atmos. Sci.", "pages": "674-701"},
+    )
+    assert ok
+    m = gb.glean_get_full_metadata("Arakawa1974Schubert")
+    assert m["journal"] == "J. Atmos. Sci."
+    assert m["pages"] == "674-701"
+
+
+def test_set_attachment(tmp_library, tmp_path):
+    src = tmp_path / "thing.pdf"
+    src.write_bytes(b"%PDF-1.4\nfake\n")
+    assert gb.glean_set_attachment("Arakawa1974Schubert", str(src), kind="main")
+    m = gb.glean_get_full_metadata("Arakawa1974Schubert")
+    mains = [a for a in m["attachments"] if a["kind"] == "main"]
+    assert len(mains) == 1
+    assert (tmp_library / mains[0]["path"]).exists()
+
+
+def test_delete(tmp_library):
+    assert gb.glean_delete("Miyawaki2023Transformer")
+    assert gb.glean_get_title("Miyawaki2023Transformer") == ""
+
+
+def test_quick_add_duplicate_returns_existing(tmp_library, monkeypatch):
+    # Monkey-patch paper_intake's crossref resolver via glean's env.
+    # The fixture already has Miyawaki2024Attention with doi 10.1175/JCLI-D-23-0456.1;
+    # calling quick_add for that DOI should return (citekey, was_added=False).
+    # We still need paper_intake's resolver to normalize the DOI — mocking that
+    # requires patching the glean CLI's paper_intake import. Simplest: call with
+    # an already-normalized DOI; normalize_identifier is idempotent for bare DOIs.
+    citekey, was_added = gb.glean_quick_add("10.1175/JCLI-D-23-0456.1")
+    assert citekey == "Miyawaki2024Attention"
+    assert was_added is False

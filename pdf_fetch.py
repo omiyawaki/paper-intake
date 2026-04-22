@@ -335,7 +335,8 @@ class FetchResult:
 
 
 def fetch_pdf(doi: str, publisher_url: str, title: str,
-              fetcher: Optional[PdfFetcher] = None) -> FetchResult:
+              fetcher: Optional[PdfFetcher] = None,
+              dir_path: Optional[str] = None) -> FetchResult:
     """Try the candidate chain. Save on first success. Return FetchResult.
 
     Each candidate is attempted twice (with a brief backoff) to absorb the
@@ -359,7 +360,7 @@ def fetch_pdf(doi: str, publisher_url: str, title: str,
                 time.sleep(3)
                 body = f.try_candidate(c)
             if body:
-                name = save_to_attachments(body, title)
+                name = save_to_attachments(body, title, dir_path=dir_path)
                 return FetchResult(name, c.label, tried)
     finally:
         if owned:

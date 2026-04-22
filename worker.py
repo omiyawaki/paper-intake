@@ -25,13 +25,14 @@ from typing import Optional
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from resolver import (
     Paper, parse_alert, classify, resolve_doi, log_unknown_publisher,
-    is_preprint_doi, crossref_metadata, normalize_identifier,
+    is_preprint_doi, crossref_metadata, normalize_identifier, verify_doi,
 )
 from pdf_fetch import PdfFetcher, fetch_pdf, BOOKENDS_ATTACHMENTS_DIR
 from supersession import (
     evaluate_pair, last_names, SupersessionVerdict,
 )
 import inventory as _inventory
+import retry_queue
 
 TOOL_DIR = os.path.dirname(os.path.abspath(__file__))
 LOG_PATH = os.path.join(TOOL_DIR, 'worker.log')
@@ -47,444 +48,46 @@ def log(msg: str, path: str = LOG_PATH):
         f.write(line)
 
 
-# ---------- AppleScript helpers (Bookends only — Mail intake is via IMAP) ----
+# ---------- Storage backend (glean) ----------
+# The old Bookends AppleScript layer was swapped out in 2026-04. Function
+# names below live in glean_backend.py and mirror the previous bookends_*
+# surface; call sites throughout worker.py just use the glean_* names.
 
-def _osa(script: str) -> str:
-    r = subprocess.run(['osascript', '-e', script],
-                       capture_output=True, text=True)
-    if r.returncode != 0:
-        raise RuntimeError(f'osascript failed: {r.stderr.strip()}\n{script}')
-    return r.stdout.rstrip('\n')
-
-
-# ---------- Bookends helpers ----------
-
-def _escape_re_for_applescript(s: str) -> str:
-    """Escape regex metachars, then double backslashes for AppleScript string literal."""
-    escaped = re.sub(r'([.^$+?|(){}\[\]\\])', r'\\\1', s)
-    return escaped.replace('\\', '\\\\')
+from glean_backend import (
+    GLEAN_LIBRARY,
+    glean_get_doi, glean_get_title, glean_get_url, glean_get_pages,
+    glean_get_full_metadata, glean_get_minimal_bulk,
+    glean_find_by_title_and_doi, glean_find_by_title_only,
+    glean_search_by_authors,
+    glean_quick_add, glean_set_doi, glean_set_attachment,
+    glean_clear_fields, glean_overwrite_metadata, glean_delete,
+)
 
 
-def bookends_get_doi(pub_id: str) -> str:
-    script = f'''
-    tell application "Bookends"
-        tell front library window
-            set p to (first publication item whose id is {pub_id})
-            return doi of p
-        end tell
-    end tell
-    '''
-    return _osa(script).strip()
+def _glean_authors_str(authors_list) -> str:
+    """Flatten glean's [{family, given}, ...] into 'Family, Given\\nFamily, Given'
+    that evaluate_pair / last_names expect."""
+    if not authors_list:
+        return ""
+    lines = []
+    for a in authors_list:
+        fam = a.get("family") if isinstance(a, dict) else ""
+        giv = a.get("given") if isinstance(a, dict) else ""
+        if fam and giv:
+            lines.append(f"{fam}, {giv}")
+        elif fam:
+            lines.append(fam)
+    return "\n".join(lines)
 
 
-def bookends_find_by_title_and_doi(title: str, doi: str) -> Optional[str]:
-    """Return pub id of the publication matching title prefix AND exact DOI.
-
-    Bookends' SQL `doi REGEX` doesn't work reliably, but `title REGEX` does.
-    So we search by a distinctive title prefix, then iterate matches and
-    compare DOI properties exactly.
-    """
-    # Build a title prefix safe for regex: take leading alphanumeric words.
-    words = re.findall(r'[A-Za-z0-9]+', title)
-    if not words:
-        return None
-    prefix_words = words[:6]  # 6 leading words is plenty distinctive
-    # Use non-word-char separator to handle hyphens, punctuation, whitespace
-    # alike (e.g. "Time-Dependent", "well-mixed", "co-author").
-    pattern = r'[^A-Za-z0-9]+'.join(prefix_words)
-    # Escape AppleScript string
-    pat_esc = pattern.replace('\\', '\\\\').replace('"', '\\"').replace("'", "\\'")
-    script = f'''
-    tell application "Bookends"
-        tell front library window
-            set out to ""
-            try
-                set pubs to sql search "title REGEX '(?i){pat_esc}'"
-                repeat with p in pubs
-                    set out to out & ((id of p) as string) & "|" & (doi of p) & linefeed
-                end repeat
-            end try
-            return out
-        end tell
-    end tell
-    '''
-    out = _osa(script)
-    target = doi.lower()
-    for line in out.splitlines():
-        if '|' not in line:
-            continue
-        pid, d = line.split('|', 1)
-        if d.strip().lower() == target:
-            return pid.strip()
+def _glean_main_attachment_path(citekey: str) -> Optional[str]:
+    """Return the filesystem path to the main attachment PDF, or None."""
+    meta = glean_get_full_metadata(citekey)
+    for a in (meta.get("attachments") or []):
+        if a.get("kind") == "main":
+            p = os.path.join(str(GLEAN_LIBRARY), a.get("path") or "")
+            return p if os.path.exists(p) else None
     return None
-
-
-def bookends_find_by_title_only(title: str) -> list[str]:
-    """Return all pub ids whose title matches the prefix of `title`.
-    Used as a fallback when find-by-title-AND-doi misses because Bookends
-    didn't populate the doi field on add (notably arxiv imports, which
-    end up with the URL field set and the doi field blank)."""
-    words = re.findall(r'[A-Za-z0-9]+', title)
-    if not words:
-        return []
-    pattern = r'[^A-Za-z0-9]+'.join(words[:6])
-    pat_esc = pattern.replace('\\', '\\\\').replace('"', '\\"').replace("'", "\\'")
-    script = f'''
-    tell application "Bookends"
-        tell front library window
-            set out to ""
-            try
-                set pubs to sql search "title REGEX '(?i){pat_esc}'"
-                repeat with p in pubs
-                    set out to out & ((id of p) as string) & linefeed
-                end repeat
-            end try
-            return out
-        end tell
-    end tell
-    '''
-    return [line.strip() for line in _osa(script).splitlines() if line.strip()]
-
-
-def bookends_set_doi(pub_id: str, doi: str):
-    esc = doi.replace('\\', '\\\\').replace('"', '\\"')
-    script = f'''
-    tell application "Bookends"
-        tell front library window
-            set p to (first publication item whose id is {pub_id})
-            set doi of p to "{esc}"
-        end tell
-    end tell
-    '''
-    _osa(script)
-
-
-def bookends_get_url(pub_id: str) -> str:
-    script = (f'tell application "Bookends" to tell front library window '
-              f'to URL of (first publication item whose id is {pub_id})')
-    return _osa(script).strip()
-
-
-def bookends_quick_add(doi: str, title: str) -> tuple[Optional[str], bool]:
-    """Add by DOI. Return (pub_id, was_newly_added).
-
-    Bookends' quick add behavior is unreliable in two ways:
-      - For duplicates it sometimes returns empty, sometimes returns a
-        reference to an unrelated publication. Workaround: do our own
-        find-by-title-and-doi before and after the call.
-      - For arxiv adds (where we pass `arXiv:<id>`), Bookends populates
-        the `url` field with the arxiv URL but leaves the `doi` field
-        empty. Workaround: after add, find the new entry by title only,
-        match by arxiv-id-in-url, and set the doi field ourselves.
-    """
-    pre_id = bookends_find_by_title_and_doi(title, doi)
-    if pre_id is not None:
-        return pre_id, False
-
-    # arXiv DOIs go through Bookends' arxiv path, which is more reliable
-    # than waiting for CrossRef to ingest a brand-new paper.
-    arxiv_match = re.match(r'10\.48550/arXiv\.(.+)$', doi, re.IGNORECASE)
-    add_token = f'arXiv:{arxiv_match.group(1)}' if arxiv_match else doi
-    script = f'tell application "Bookends" to quick add {{"{add_token}"}}'
-    try:
-        _osa(script)
-    except RuntimeError:
-        # AppleEvent timeout (-1712): Bookends may have created the entry
-        # before the timeout. Check before propagating the error — otherwise
-        # the caller retries quick_add next tick, creating duplicates.
-        post_id = bookends_find_by_title_and_doi(title, doi)
-        if post_id is not None:
-            return post_id, True
-        raise
-
-    # Standard post-add lookup
-    post_id = bookends_find_by_title_and_doi(title, doi)
-    if post_id is not None:
-        return post_id, True
-
-    # arxiv fallback: Bookends often leaves doi empty. Find by title alone,
-    # match the new entry by arxiv id in the URL field, then set doi.
-    if arxiv_match:
-        arxiv_id = arxiv_match.group(1)
-        for cid in bookends_find_by_title_only(title):
-            try:
-                url = bookends_get_url(cid)
-            except Exception:
-                continue
-            if arxiv_id in url:
-                # Only set the doi if it's currently empty (don't overwrite
-                # a different doi the entry might already carry).
-                try:
-                    existing = bookends_get_doi(cid)
-                except Exception:
-                    existing = ''
-                if not existing:
-                    bookends_set_doi(cid, doi)
-                return cid, True
-
-    return None, False
-
-
-def bookends_get_pages(pub_id: str) -> str:
-    script = f'''
-    tell application "Bookends"
-        tell front library window
-            set p to (first publication item whose id is {pub_id})
-            return pages of p
-        end tell
-    end tell
-    '''
-    return _osa(script)
-
-
-def bookends_set_attachment(pub_id: str, filename: str):
-    # filename is the basename inside the Bookends attachments folder.
-    # AppleScript string literal: escape quotes and backslashes.
-    esc = filename.replace('\\', '\\\\').replace('"', '\\"')
-    script = f'''
-    tell application "Bookends"
-        tell front library window
-            set p to (first publication item whose id is {pub_id})
-            set attachments of p to "{esc}"
-        end tell
-    end tell
-    '''
-    _osa(script)
-
-
-def bookends_get_title(pub_id: str) -> str:
-    script = f'''
-    tell application "Bookends"
-        tell front library window
-            set p to (first publication item whose id is {pub_id})
-            return title of p
-        end tell
-    end tell
-    '''
-    return _osa(script)
-
-
-def bookends_clear_fields(pub_id: str, clear_abstract: bool, clear_pages: bool):
-    stmts = []
-    if clear_abstract:
-        stmts.append('set abstract of p to ""')
-    if clear_pages:
-        stmts.append('set pages of p to ""')
-    if not stmts:
-        return
-    body = '\n            '.join(stmts)
-    script = f'''
-    tell application "Bookends"
-        tell front library window
-            set p to (first publication item whose id is {pub_id})
-            {body}
-        end tell
-    end tell
-    '''
-    _osa(script)
-
-
-def bookends_get_minimal_bulk(pub_ids: list[str]) -> list[dict]:
-    """Read (id, title, authors, doi, attachments) for many publications in
-    ONE osascript call. ~150x faster than calling bookends_get_full_metadata
-    in a loop because each osascript invocation has ~0.5s of fixed overhead.
-    """
-    if not pub_ids:
-        return []
-    ids_list = ', '.join(pub_ids)
-    script = f'''
-    tell application "Bookends"
-        tell front library window
-            set out to ""
-            repeat with pid in {{{ids_list}}}
-                try
-                    set p to (first publication item whose id is pid)
-                    set out to out & (id of p as string) & "<<F>>" & ¬
-                                     (title of p) & "<<F>>" & ¬
-                                     (authors of p) & "<<F>>" & ¬
-                                     (doi of p) & "<<F>>" & ¬
-                                     (attachments of p) & "<<R>>"
-                end try
-            end repeat
-            return out
-        end tell
-    end tell
-    '''
-    raw = _osa(script)
-    rows = []
-    for record in raw.split('<<R>>'):
-        if not record.strip():
-            continue
-        parts = record.split('<<F>>')
-        while len(parts) < 5:
-            parts.append('')
-        rows.append({
-            'id': parts[0].strip(),
-            'title': parts[1],
-            'authors': parts[2],
-            'doi': parts[3],
-            'attachments': parts[4],
-        })
-    return rows
-
-
-def bookends_get_full_metadata(pub_id: str) -> dict:
-    """Read every field needed for an in-place merge."""
-    script = f'''
-    tell application "Bookends"
-        tell front library window
-            set p to (first publication item whose id is {pub_id})
-            return (title of p) & "<<|>>" & ¬
-                   (authors of p) & "<<|>>" & ¬
-                   (journal of p) & "<<|>>" & ¬
-                   (volume of p) & "<<|>>" & ¬
-                   (pages of p) & "<<|>>" & ¬
-                   (publication date string of p) & "<<|>>" & ¬
-                   (doi of p) & "<<|>>" & ¬
-                   (URL of p) & "<<|>>" & ¬
-                   (attachments of p)
-        end tell
-    end tell
-    '''
-    out = _osa(script)
-    parts = out.split('<<|>>')
-    while len(parts) < 9:
-        parts.append('')
-    return {
-        'title': parts[0], 'authors': parts[1], 'journal': parts[2],
-        'volume': parts[3], 'pages': parts[4], 'date': parts[5],
-        'doi': parts[6], 'url': parts[7], 'attachments': parts[8],
-    }
-
-
-BIBMATCH_INDEX_PATH = '/Users/miyawaki/Documents/Work/reviews/tools/library_index.json'
-
-_BIBMATCH_INDEX_CACHE: Optional[list[dict]] = None
-
-
-def _load_bibmatch_index() -> Optional[list[dict]]:
-    """Load the bibmatch library index (cached). Returns None if unavailable.
-
-    The index is a JSON snapshot of every Bookends publication's id, authors,
-    title, doi, and attachment. Iterating it in Python (microseconds) is
-    drastically faster than reading the same fields via AppleScript (~0.5s
-    per record). The trade-off: the index can be stale, missing very recent
-    Bookends additions. For supersession this is acceptable because we're
-    looking for an OLDER version of the just-added paper.
-    """
-    global _BIBMATCH_INDEX_CACHE
-    if _BIBMATCH_INDEX_CACHE is not None:
-        return _BIBMATCH_INDEX_CACHE
-    try:
-        with open(BIBMATCH_INDEX_PATH) as f:
-            data = json.load(f)
-        _BIBMATCH_INDEX_CACHE = data.get('entries', [])
-        # Warn if the index is stale (>30 days) — supersession may miss
-        # recently-added preprints. User can rebuild via:
-        #   python3 /Users/miyawaki/Documents/Work/reviews/tools/bibmatch.py index
-        from datetime import datetime as _dt
-        updated = data.get('updated')
-        if updated:
-            try:
-                age_days = (_dt.utcnow() - _dt.fromisoformat(updated)).days
-                if age_days > 30:
-                    log(f'WARN: bibmatch index is {age_days} days old. '
-                        f'Supersession may miss recent additions. Rebuild: '
-                        f'python3 /Users/miyawaki/Documents/Work/reviews/'
-                        f'tools/bibmatch.py index')
-            except Exception:
-                pass
-    except Exception:
-        _BIBMATCH_INDEX_CACHE = []
-    return _BIBMATCH_INDEX_CACHE
-
-
-def bookends_search_by_authors(surnames: set[str], exclude_id: str) -> list[str]:
-    """Return Bookends pub ids whose authors field matches ANY of the surnames.
-
-    Used to find candidates for supersession matching. Excludes the just-added
-    entry itself.
-    """
-    if not surnames:
-        return []
-    # Build regex alternation, escape each name (all alphabetic so no escaping
-    # needed beyond word boundaries).
-    pattern = '|'.join(sorted(surnames))
-    script = f'''
-    tell application "Bookends"
-        tell front library window
-            set out to ""
-            try
-                set pubs to sql search "authors REGEX '(?i)\\\\b({pattern})\\\\b'"
-                repeat with p in pubs
-                    set out to out & ((id of p) as string) & linefeed
-                end repeat
-            end try
-            return out
-        end tell
-    end tell
-    '''
-    ids = []
-    for line in _osa(script).splitlines():
-        line = line.strip()
-        if line and line != exclude_id:
-            ids.append(line)
-    return ids
-
-
-def bookends_overwrite_metadata(pub_id: str, src: dict, new_attachment: Optional[str]):
-    """Rewrite an existing publication's fields with metadata from `src`.
-
-    Used when a newly-added entry supersedes an existing preprint: we keep the
-    existing entry's id (preserving any user-attached citekey, notes, group
-    memberships) but rewrite its bibliographic fields with the journal version.
-
-    Uses `set properties of p to {...}` record syntax — needed because some
-    Bookends property names (e.g. `volume`) collide with reserved AppleScript
-    keywords when used in `set X of p to ...` form.
-    """
-    def lit(s: str) -> str:
-        """AppleScript expression evaluating to s. Multi-line values are
-        emitted as `"line1" & linefeed & "line2" ...` because AppleScript
-        string literals can't span lines."""
-        if not s:
-            return '""'
-        s = s.replace('\r', '')
-        parts = s.split('\n')
-        escaped = ['"' + p.replace('\\', '\\\\').replace('"', '\\"') + '"'
-                   for p in parts]
-        return ' & linefeed & '.join(escaped)
-
-    fields = [
-        ('title',                   lit(src['title'])),
-        ('authors',                 lit(src['authors'])),
-        ('journal',                 lit(src['journal'])),
-        ('volume',                  lit(src['volume'])),
-        ('pages',                   lit(src['pages'])),
-        ('publication date string', lit(src['date'])),
-        ('doi',                     lit(src['doi'])),
-        ('URL',                     lit(src['url'])),
-    ]
-    if new_attachment is not None:
-        fields.append(('attachments', lit(new_attachment)))
-    record = ', '.join(f'{k}:{v}' for k, v in fields)
-    script = f'''
-    tell application "Bookends"
-        tell front library window
-            set p to (first publication item whose id is {pub_id})
-            set properties of p to {{{record}}}
-        end tell
-    end tell
-    '''
-    _osa(script)
-
-
-def bookends_delete(pub_id: str):
-    script = (
-        f'tell application "Bookends" to tell front library window '
-        f'to delete (first publication item whose id is {pub_id})'
-    )
-    _osa(script)
 
 
 def is_bogus_pages(pages: str) -> bool:
@@ -515,7 +118,7 @@ def is_bogus_pages(pages: str) -> bool:
 class PaperOutcome:
     paper: Paper
     status: str  # 'added' | 'duplicate' | 'skipped_preprint' | 'skipped_abstract' | 'skipped_nonpub'
-                 # | 'failed_unknown_publisher' | 'failed_verify' | 'failed_error'
+                 # | 'queued_retry' | 'failed_unknown_publisher' | 'failed_verify' | 'failed_error'
     doi: Optional[str] = None
     method: str = ''
     detail: str = ''
@@ -534,7 +137,7 @@ class EmailOutcome:
     @property
     def all_clean(self) -> bool:
         clean = {'added', 'duplicate', 'skipped_preprint',
-                 'skipped_abstract', 'skipped_nonpub'}
+                 'skipped_abstract', 'skipped_nonpub', 'queued_retry'}
         return bool(self.paper_outcomes) and all(
             o.status in clean for o in self.paper_outcomes
         )
@@ -542,13 +145,16 @@ class EmailOutcome:
 
 def process_eml(eml_path: str, already_added_dois: set[str],
                 dry_run: bool = False,
-                fetcher: Optional[PdfFetcher] = None) -> EmailOutcome:
+                fetcher: Optional[PdfFetcher] = None,
+                message_id: Optional[str] = None) -> EmailOutcome:
     papers = parse_alert(eml_path)
     subject = papers[0].alert_author if papers else ''
-    outcome = EmailOutcome(message_id=None, eml_path=eml_path, subject=subject)
+    outcome = EmailOutcome(message_id=message_id, eml_path=eml_path,
+                           subject=subject)
 
     for paper in papers:
-        po = _process_paper(paper, already_added_dois, dry_run, fetcher)
+        po = _process_paper(paper, already_added_dois, dry_run, fetcher,
+                            message_id=message_id, subject=subject)
         outcome.paper_outcomes.append(po)
     return outcome
 
@@ -576,17 +182,13 @@ def _heal_existing_entry(pub_id: str, doi: str, paper: Paper,
     """
     if dry_run:
         return None, []
-    # Live state — bibmatch index can be stale.
+    # Live state — read from glean.
     try:
-        att = _osa(
-            f'tell application "Bookends" to tell front library window '
-            f'to attachments of (first publication item whose id is {pub_id})'
-        ).strip()
-        abs_text = _osa(
-            f'tell application "Bookends" to tell front library window '
-            f'to abstract of (first publication item whose id is {pub_id})'
-        )
-        pages = bookends_get_pages(pub_id)
+        meta = glean_get_full_metadata(pub_id)
+        att_list = meta.get("attachments") or []
+        att = "yes" if any(a.get("kind") == "main" for a in att_list) else ""
+        abs_text = meta.get("abstract") or ""
+        pages = meta.get("pages") or ""
     except Exception as e:
         log(f'WARN: heal live-check failed for {pub_id}: {e}')
         return None, []
@@ -595,7 +197,7 @@ def _heal_existing_entry(pub_id: str, doi: str, paper: Paper,
     clear_pages = is_bogus_pages(pages)
     if abs_text or clear_pages:
         try:
-            bookends_clear_fields(pub_id,
+            glean_clear_fields(pub_id,
                                   clear_abstract=bool(abs_text),
                                   clear_pages=clear_pages)
             actions = []
@@ -612,29 +214,39 @@ def _heal_existing_entry(pub_id: str, doi: str, paper: Paper,
         return None, []
     title = ''
     try:
-        title = bookends_get_title(pub_id) or paper.title
+        title = glean_get_title(pub_id) or paper.title
     except Exception:
         title = paper.title
+    staging = tempfile.mkdtemp(prefix="paper_intake_pdf_")
     try:
-        pf = fetch_pdf(doi, paper.publisher_url, title, fetcher=fetcher)
-    except Exception as e:
-        log(f'WARN: heal PDF fetch raised for {doi}: {e}')
-        return None, []
-    if pf.filename:
         try:
-            bookends_set_attachment(pub_id, pf.filename)
-            log(f'PDF BACKFILLED for {doi}: "{pf.filename}" via {pf.candidate_label}')
-            return pf.filename, pf.tried
+            pf = fetch_pdf(doi, paper.publisher_url, title, fetcher=fetcher,
+                           dir_path=staging)
         except Exception as e:
-            log(f'WARN: heal set-attachment failed for {doi}: {e}')
-    else:
-        log(f'PDF backfill skipped for {doi}: tried={pf.tried} ({pf.reason})')
-    return None, pf.tried
+            log(f'WARN: heal PDF fetch raised for {doi}: {e}')
+            return None, []
+        if pf.filename:
+            try:
+                src = os.path.join(staging, pf.filename)
+                if glean_set_attachment(pub_id, src, move=True):
+                    log(f'PDF BACKFILLED for {doi}: "{pf.filename}" via {pf.candidate_label}')
+                    return pf.filename, pf.tried
+                log(f'WARN: heal set-attachment returned false for {doi}')
+            except Exception as e:
+                log(f'WARN: heal set-attachment failed for {doi}: {e}')
+        else:
+            log(f'PDF backfill skipped for {doi}: tried={pf.tried} ({pf.reason})')
+        return None, pf.tried
+    finally:
+        try: os.rmdir(staging)
+        except OSError: pass
 
 
 def _process_paper(paper: Paper, already_added_dois: set[str],
                    dry_run: bool,
-                   fetcher: Optional[PdfFetcher] = None) -> PaperOutcome:
+                   fetcher: Optional[PdfFetcher] = None,
+                   message_id: Optional[str] = None,
+                   subject: str = '') -> PaperOutcome:
     cls = classify(paper)
     if cls == 'abstract':
         return PaperOutcome(paper, 'skipped_abstract')
@@ -656,44 +268,67 @@ def _process_paper(paper: Paper, already_added_dois: set[str],
                             detail=paper.publisher_url)
 
     if res.doi and not res.verified:
+        # CrossRef 404: DOI is valid-looking but not yet indexed (fresh
+        # preprints, brand-new journal DOIs). Queue for later retry and
+        # let the email leave the inbox — metadata is safely persisted
+        # in pending_verify.json and will be rechecked on a backoff.
+        if not dry_run and message_id:
+            retry_queue.enqueue(
+                message_id=message_id, doi=res.doi, method=res.method,
+                title=paper.title, authors_line=paper.authors_line,
+                publisher_url=paper.publisher_url,
+                alert_author=paper.alert_author, subject=subject,
+                reason=res.reason,
+            )
+            log(f'QUEUED RETRY: {res.doi} — {res.reason}. '
+                f'Will recheck CrossRef on backoff schedule.')
+            return PaperOutcome(paper, 'queued_retry', doi=res.doi,
+                                method=res.method, detail=res.reason)
         log(f'DOI VERIFY FAILED: {res.doi} — {res.reason}. Skipping to be safe.')
         return PaperOutcome(paper, 'failed_verify', doi=res.doi,
                             detail=res.reason)
 
-    doi = res.doi
+    return _process_verified_paper(paper, res.doi, res.method,
+                                   already_added_dois, dry_run, fetcher)
+
+
+def _process_verified_paper(paper: Paper, doi: str, method: str,
+                             already_added_dois: set[str],
+                             dry_run: bool,
+                             fetcher: Optional[PdfFetcher]) -> PaperOutcome:
+    """Post-verify pipeline: dedup -> add -> cleanup -> PDF -> supersession.
+
+    Callers are `_process_paper` (after CrossRef round-trip passes) and
+    the retry-queue processor (after a previously-404ing DOI resolves).
+    Both enter here with a DOI that publishers.json accepted and CrossRef
+    now confirms.
+    """
     doi_lc = doi.lower()
 
     if doi_lc in already_added_dois:
         log(f'DUPLICATE in batch: {doi} — already processed from earlier email')
         return PaperOutcome(paper, 'duplicate', doi=doi, method='batch')
 
-    # Fast DOI-based pre-check via bibmatch index — catches duplicates whose
-    # stored title differs from the alert/CrossRef title (so the title-based
-    # find-by-title-and-doi inside bookends_quick_add would miss them).
-    bm_index = _load_bibmatch_index()
-    if bm_index:
-        for entry in bm_index:
-            if (entry.get('doi') or '').lower() == doi_lc:
-                already_added_dois.add(doi_lc)
-                eid = entry.get('id', '')
-                cid = eid.split(':', 1)[1] if ':' in eid else eid
-                log(f'DUPLICATE in Bookends: {doi} (id={cid}, found via bibmatch index)')
-                # Self-heal: clear abstract, strip bogus pages, backfill PDF
-                pdf_filename, pdf_tried = _heal_existing_entry(
-                    cid, doi, paper, fetcher, dry_run)
-                return PaperOutcome(paper, 'duplicate', doi=doi,
-                                    method='bibmatch',
-                                    pdf_filename=pdf_filename,
-                                    pdf_tried=pdf_tried)
+    # Fast DOI-based pre-check via glean's SQLite index (O(1) DOI lookup).
+    existing_ck = glean_find_by_title_and_doi(paper.title, doi)
+    if existing_ck:
+        already_added_dois.add(doi_lc)
+        log(f'DUPLICATE in glean: {doi} (citekey={existing_ck})')
+        pdf_filename, pdf_tried = _heal_existing_entry(
+            existing_ck, doi, paper, fetcher, dry_run)
+        return PaperOutcome(paper, 'duplicate', doi=doi,
+                            method='glean',
+                            pdf_filename=pdf_filename,
+                            pdf_tried=pdf_tried)
 
     if dry_run:
         already_added_dois.add(doi_lc)
-        log(f'[DRY RUN] would add {doi} via {res.method}')
-        return PaperOutcome(paper, 'added', doi=doi, method=res.method,
+        log(f'[DRY RUN] would add {doi} via {method}')
+        return PaperOutcome(paper, 'added', doi=doi, method=method,
                             detail='dry-run')
 
     try:
-        pub_id, was_added = bookends_quick_add(doi, paper.title)
+        pub_id, was_added = glean_quick_add(doi, paper.title)
     except Exception as e:
         log(f'BOOKENDS ADD FAILED: {doi}: {e}')
         return PaperOutcome(paper, 'failed_error', doi=doi, detail=str(e))
@@ -713,10 +348,10 @@ def _process_paper(paper: Paper, already_added_dois: set[str],
                             pdf_filename=pdf_filename, pdf_tried=pdf_tried)
 
     try:
-        pages = bookends_get_pages(pub_id)
+        pages = glean_get_pages(pub_id)
         clear_pages = is_bogus_pages(pages)
-        bookends_clear_fields(pub_id, clear_abstract=True, clear_pages=clear_pages)
-        log(f'ADDED {doi} (id={pub_id}, via {res.method}, '
+        glean_clear_fields(pub_id, clear_abstract=True, clear_pages=clear_pages)
+        log(f'ADDED {doi} (id={pub_id}, via {method}, '
             f'pages_before="{pages}", pages_cleared={clear_pages})')
     except Exception as e:
         log(f'WARN: added {doi} (id={pub_id}) but field cleanup failed: {e}')
@@ -729,19 +364,27 @@ def _process_paper(paper: Paper, already_added_dois: set[str],
     # deleted. User is instructed to fetch manually via Bookends' menu.
     pdf_filename: Optional[str] = None
     pdf_tried: list[str] = []
+    staging = tempfile.mkdtemp(prefix="paper_intake_pdf_")
     try:
-        be_title = bookends_get_title(pub_id) or paper.title
-        pf = fetch_pdf(doi, paper.publisher_url, be_title, fetcher=fetcher)
+        be_title = glean_get_title(pub_id) or paper.title
+        pf = fetch_pdf(doi, paper.publisher_url, be_title, fetcher=fetcher,
+                       dir_path=staging)
         pdf_tried = pf.tried
         if pf.filename:
             pdf_filename = pf.filename
-            bookends_set_attachment(pub_id, pdf_filename)
-            log(f'PDF FETCHED for {doi}: "{pdf_filename}" via {pf.candidate_label}')
+            src = os.path.join(staging, pdf_filename)
+            if glean_set_attachment(pub_id, src, move=True):
+                log(f'PDF FETCHED for {doi}: "{pdf_filename}" via {pf.candidate_label}')
+            else:
+                log(f'WARN: set-attachment returned false for {doi}')
         else:
             log(f'PDF NOT FETCHED for {doi}: tried={pf.tried} ({pf.reason}). '
-                f'Fetch manually via Bookends > Get PDF > From Internet.')
+                f'Fetch manually via `glean add --quiet <doi>` + `glean attach`.')
     except Exception as e:
         log(f'WARN: PDF fetch raised for {doi}: {e}')
+    finally:
+        try: os.rmdir(staging)
+        except OSError: pass
 
     # Supersession check: did we just add a journal version of an existing
     # preprint, or a redundant preprint of an existing paper?
@@ -759,15 +402,11 @@ def _process_paper(paper: Paper, already_added_dois: set[str],
     except Exception as e:
         log(f'WARN: supersession check raised for {doi}: {e}')
 
-    # Sync the canonical surviving entry into the bibmatch index so future
-    # supersession lookups see it without waiting for a full bibmatch rebuild.
-    if surviving_id:
-        try:
-            _bibmatch_index_append(surviving_id, pdf_filename)
-        except Exception as e:
-            log(f'WARN: bibmatch index sync failed for {surviving_id}: {e}')
+    # Bibmatch sync is no longer needed: bibmatch reads live from glean
+    # (`glean export --format json --all`). The new record is already
+    # indexed by glean at this point.
 
-    return PaperOutcome(paper, 'added', doi=doi, method=res.method,
+    return PaperOutcome(paper, 'added', doi=doi, method=method,
                         pdf_filename=pdf_filename, pdf_tried=pdf_tried,
                         supersession=supersession_msg)
 
@@ -791,44 +430,51 @@ def _check_supersession(new_pid: str, new_doi: str,
     candidate count; the per-candidate Python filters then prune ~95% before
     we ever read PDFs or invoke `evaluate_pair`.
     """
-    new_meta = bookends_get_full_metadata(new_pid)
-    new_authors = new_meta['authors']
-    new_surnames = last_names(new_authors)
+    new_meta = glean_get_full_metadata(new_pid)
+    # glean stores authors as [{family, given}, ...]; evaluate_pair/last_names
+    # expect a 'Family, Given\n...' string. Flatten once.
+    new_authors_str = _glean_authors_str(new_meta.get('authors') or [])
+    new_surnames = last_names(new_authors_str)
     if not new_surnames:
         return None
 
-    # Use the bibmatch JSON index as the candidate source — iterating in
-    # Python over 5500 records is ~10ms vs minutes via AppleScript.
-    index = _load_bibmatch_index()
-    if not index:
-        log('SUPERSESSION: bibmatch index unavailable; skipping check.')
+    # Candidate set: records sharing at least one surname with the new paper
+    # (cuts ~95% of the library). This replaces the old bibmatch-index scan.
+    candidate_ckeys = glean_search_by_authors(new_surnames, exclude_id=new_pid)
+    if not candidate_ckeys:
         return None
 
-    new_pdf_path = _pdf_path_for(new_pdf_filename)
+    new_pdf_path = _glean_main_attachment_path(new_pid)
     new_is_preprint = is_preprint_doi(new_doi)
     new_doi_lc = new_doi.lower()
 
-    for entry in index:
-        # Bibmatch index id format: 'be:<bookends_id>'
-        eid = entry.get('id', '')
-        cid = eid.split(':', 1)[1] if ':' in eid else eid
-        if cid == new_pid:
+    # Bulk-read (title, doi, authors, year) for the candidates.
+    bulk = {row['id']: row for row in glean_get_minimal_bulk(candidate_ckeys)}
+
+    for cid in candidate_ckeys:
+        entry = bulk.get(cid)
+        if not entry:
             continue
         old_doi = entry.get('doi') or ''
         if not old_doi or old_doi.lower() == new_doi_lc:
             continue
 
-        # Bibmatch stores authors as a list — join for last_names() compat.
-        authors_list = entry.get('authors') or []
-        if isinstance(authors_list, list):
-            authors_str = '\n'.join(authors_list)
-        else:
-            authors_str = authors_list
+        # authors_flat is "Family Given; Family Given"; convert to the
+        # "Family, Given\n..." shape last_names/evaluate_pair expect.
+        authors_flat = entry.get('authors') or ''
+        authors_lines = []
+        for piece in authors_flat.split(';'):
+            piece = piece.strip()
+            if not piece:
+                continue
+            parts = piece.split(None, 1)
+            if len(parts) == 2:
+                authors_lines.append(f"{parts[0]}, {parts[1]}")
+            else:
+                authors_lines.append(parts[0])
+        authors_str = '\n'.join(authors_lines)
         old_surnames = last_names(authors_str)
         if not old_surnames:
-            continue
-        # Cheap filter: at least one shared surname (cuts ~95% of library).
-        if not old_surnames & new_surnames:
             continue
 
         old_is_preprint = is_preprint_doi(old_doi)
@@ -840,15 +486,11 @@ def _check_supersession(new_pid: str, new_doi: str,
             continue
 
         # Past all cheap filters. Resolve PDFs and run the full verdict.
-        attachment = entry.get('attachment') or ''
-        old_pdf_path = _pdf_path_for(attachment.split('\n')[0]
-                                     if attachment else None)
-        c = {'id': cid, 'title': entry.get('title') or '',
-             'authors': authors_str, 'doi': old_doi}
+        old_pdf_path = _glean_main_attachment_path(cid)
         verdict = evaluate_pair(
-            new_title=new_meta['title'], new_authors=new_authors,
+            new_title=new_meta.get('title') or '', new_authors=new_authors_str,
             new_doi=new_doi, new_pdf_path=new_pdf_path,
-            old_title=c['title'], old_authors=c['authors'],
+            old_title=entry.get('title') or '', old_authors=authors_str,
             old_doi=old_doi, old_pdf_path=old_pdf_path,
         )
         if not verdict.same_paper:
@@ -860,28 +502,39 @@ def _check_supersession(new_pid: str, new_doi: str,
         # Decide who wins. Prefer the journal version. If both same kind,
         # existing wins (don't churn).
         if new_is_preprint and not old_is_preprint:
-            # New (preprint) is redundant — existing journal version wins.
             log(f'SUPERSESSION: dropping new preprint {new_doi} (id={new_pid}); '
                 f'journal version {old_doi} (id={cid}) already in library. '
                 f'Match: {verdict.confidence} ({verdict.reason}).')
-            bookends_delete(new_pid)
+            glean_delete(new_pid)
             return f'dropped (existing journal version {old_doi} wins)'
         elif old_is_preprint and not new_is_preprint:
-            # New journal version supersedes existing preprint. In-place merge
-            # to preserve user data on existing entry.
-            new_attach = (new_meta['attachments'] or None)
+            # In-place merge into the existing preprint entry, preserving
+            # any user data (tags, notes). The new entry is then dropped.
+            # glean_overwrite_metadata takes a flat dict; translate the
+            # journal version's metadata from glean's format.
+            src = {
+                'title': new_meta.get('title') or '',
+                'doi': new_doi,
+                'journal': new_meta.get('journal') or '',
+                'volume': new_meta.get('volume') or '',
+                'issue': new_meta.get('issue') or '',
+                'pages': new_meta.get('pages') or '',
+                'publisher': new_meta.get('publisher') or '',
+                'url': new_meta.get('url') or '',
+                'year': new_meta.get('year') or '',
+            }
             log(f'SUPERSESSION: in-place update — existing preprint {old_doi} '
                 f'(id={cid}) overwritten with journal metadata from {new_doi}. '
                 f'Match: {verdict.confidence} ({verdict.reason}).')
-            bookends_overwrite_metadata(cid, new_meta, new_attach)
-            bookends_delete(new_pid)
+            glean_overwrite_metadata(cid, src,
+                                     new_attachment=new_pdf_path)
+            glean_delete(new_pid)
             return f'merged into existing entry id={cid} (was {old_doi})'
         else:
-            # Same kind. Treat as duplicate; existing wins.
             log(f'DUPLICATE (by content match): new {new_doi} (id={new_pid}) '
                 f'matches existing {old_doi} (id={cid}). Dropping new. '
                 f'{verdict.confidence}: {verdict.reason}.')
-            bookends_delete(new_pid)
+            glean_delete(new_pid)
             return f'dropped (existing duplicate id={cid})'
     return None
 
@@ -970,6 +623,81 @@ def run_eml(eml_path: str, dry_run: bool):
 
 
 
+def _process_retry_queue(already_added_dois: set[str], dry_run: bool,
+                         fetcher: Optional[PdfFetcher]) -> list[EmailOutcome]:
+    """Walk due entries of pending_verify.json. For each, re-run CrossRef
+    verification. If the DOI is now indexed, feed the paper into the
+    post-verify pipeline and remove it from the queue. If still failing,
+    reschedule on exponential backoff (or give up after MAX_RETRIES).
+
+    Returns synthetic EmailOutcome objects (one per due entry) so the
+    tick summary and report include retry activity.
+    """
+    due = retry_queue.due_entries()
+    if due:
+        log(f'RETRY QUEUE: {len(due)} entries due this tick '
+            f'({len(retry_queue.all_entries())} total queued)')
+    else:
+        return []
+
+    outcomes: list[EmailOutcome] = []
+    for e in due:
+        paper = Paper(
+            title=e.title, authors_line=e.authors_line,
+            publisher_url=e.publisher_url,
+            source_eml='<retry queue>', alert_author=e.alert_author,
+        )
+        outcome = EmailOutcome(
+            message_id=e.message_id,
+            eml_path='<retry queue>',
+            subject=f'RETRY: {e.subject}',
+        )
+
+        ok, cr_title = verify_doi(e.doi, e.title)
+        if not ok:
+            reason = (f'still 404 / title mismatch: "{cr_title[:80]}"'
+                      if cr_title else 'still 404')
+            if dry_run:
+                outcome.paper_outcomes.append(PaperOutcome(
+                    paper, 'queued_retry', doi=e.doi, method=e.method,
+                    detail=f'[dry-run] {reason}'))
+                outcomes.append(outcome)
+                continue
+            updated = retry_queue.reschedule_failure(
+                e.message_id, e.doi, reason)
+            if updated is None:
+                log(f'RETRY EXHAUSTED: {e.doi} ({e.title[:60]}). '
+                    f'Moved to pending_verify_gaveup.json after '
+                    f'{retry_queue.MAX_RETRIES} attempts. Manual review needed.')
+                outcome.paper_outcomes.append(PaperOutcome(
+                    paper, 'failed_verify', doi=e.doi, method=e.method,
+                    detail=f'gave up after {retry_queue.MAX_RETRIES} retries: {reason}'))
+            else:
+                retries_left = retry_queue.MAX_RETRIES - updated.retry_count
+                log(f'RETRY {updated.retry_count}/{retry_queue.MAX_RETRIES} '
+                    f'failed for {e.doi}: {reason}. '
+                    f'Next retry in '
+                    f'{retry_queue.RETRY_DELAYS_S[updated.retry_count] // 3600}h '
+                    f'({retries_left} retries left).')
+                outcome.paper_outcomes.append(PaperOutcome(
+                    paper, 'queued_retry', doi=e.doi, method=e.method,
+                    detail=reason))
+            outcomes.append(outcome)
+            continue
+
+        # Verified this time. Run the standard post-verify pipeline.
+        log(f'RETRY SUCCESS: {e.doi} now verifies '
+            f'(after {e.retry_count} prior attempts). Processing as normal add.')
+        po = _process_verified_paper(
+            paper, e.doi, e.method, already_added_dois, dry_run, fetcher)
+        outcome.paper_outcomes.append(po)
+        if not dry_run and po.status in {'added', 'duplicate'}:
+            retry_queue.mark_success(e.message_id, e.doi)
+        outcomes.append(outcome)
+
+    return outcomes
+
+
 def run_scan(dry_run: bool):
     """Pull Scholar alerts via IMAP from INBOX + Junk, route each through
     the intake pipeline, and move handled messages to the iCloud Deleted
@@ -992,13 +720,19 @@ def run_scan(dry_run: bool):
     clean_messages = []  # full ImapMessage objects, source_folder preserved
     fetcher = None if dry_run else PdfFetcher()
     try:
+        # Retry previously-queued DOIs before the fresh IMAP scan. Running
+        # first means any just-indexed DOI is seen by the batch-dedup set
+        # before a new alert for the same paper would ask us to add it twice.
+        retry_outcomes = _process_retry_queue(added_dois, dry_run, fetcher)
+        outcomes.extend(retry_outcomes)
+
         for m in messages:
             with tempfile.NamedTemporaryFile('w', suffix='.eml', delete=False) as f:
                 f.write(m.source)
                 tmp_path = f.name
             try:
-                outcome = process_eml(tmp_path, added_dois, dry_run, fetcher)
-                outcome.message_id = m.message_id
+                outcome = process_eml(tmp_path, added_dois, dry_run, fetcher,
+                                       message_id=m.message_id)
                 outcomes.append(outcome)
                 if outcome.all_clean and not dry_run:
                     clean_messages.append(m)
@@ -1043,88 +777,6 @@ def _write_failure(outcome: EmailOutcome):
     with open(FAILURES_PATH, 'a') as f:
         f.write('\n'.join(lines) + '\n')
 
-
-def _bibmatch_first_author_last(authors_str: str) -> str:
-    """Match bibmatch's first_author_last extraction (lowercase, alpha-only)."""
-    first = authors_str.split('\n', 1)[0].strip()
-    if ',' in first:
-        surname = first.split(',', 1)[0].strip()
-    else:
-        parts = first.split()
-        surname = parts[-1] if parts else ''
-    import unicodedata
-    n = unicodedata.normalize('NFKD', surname)
-    n = ''.join(c for c in n if not unicodedata.combining(c))
-    return re.sub(r'[^a-z]', '', n.lower())
-
-
-def _bibmatch_index_append(pub_id: str, attachment_filename: Optional[str]):
-    """Append the just-added Bookends entry to the bibmatch JSON index.
-
-    Keeps the index current for supersession lookups without a full rebuild
-    (which would re-scan all 5500 publications via AppleScript). Also updates
-    our in-process cache so subsequent supersession checks see the new entry.
-    """
-    try:
-        meta = bookends_get_full_metadata(pub_id)
-    except Exception as e:
-        log(f'WARN: bibmatch index append failed reading metadata for {pub_id}: {e}')
-        return
-    authors_list = [a.strip() for a in meta['authors'].split('\n') if a.strip()]
-    new_entry = {
-        'id': f'be:{pub_id}',
-        'authors': authors_list,
-        'first_author_last': _bibmatch_first_author_last(meta['authors']),
-        'year': meta['date'],
-        'title': meta['title'],
-        'journal': meta['journal'],
-        'volume': meta['volume'],
-        'pages': meta['pages'],
-        'doi': meta['doi'],
-        'attachment': attachment_filename or '',
-        'source': 'bookends',
-    }
-    try:
-        with open(BIBMATCH_INDEX_PATH) as f:
-            index = json.load(f)
-    except Exception as e:
-        log(f'WARN: bibmatch index append failed reading index: {e}')
-        return
-    # If the entry's id is already present (e.g. user re-runs worker on a
-    # paper already in library), replace rather than duplicate.
-    entries = index.get('entries', [])
-    target_id = new_entry['id']
-    replaced = False
-    for i, e in enumerate(entries):
-        if e.get('id') == target_id:
-            entries[i] = new_entry
-            replaced = True
-            break
-    if not replaced:
-        entries.append(new_entry)
-    index['entries'] = entries
-    index['count'] = len(entries)
-    index['updated'] = datetime.now().isoformat(timespec='seconds')
-    tmp = BIBMATCH_INDEX_PATH + '.tmp'
-    try:
-        with open(tmp, 'w') as f:
-            json.dump(index, f, ensure_ascii=False, indent=None,
-                      separators=(',', ':'))
-        os.replace(tmp, BIBMATCH_INDEX_PATH)
-    except Exception as e:
-        log(f'WARN: bibmatch index append failed writing: {e}')
-        return
-    # Sync in-process cache too.
-    global _BIBMATCH_INDEX_CACHE
-    if _BIBMATCH_INDEX_CACHE is not None:
-        if replaced:
-            for i, e in enumerate(_BIBMATCH_INDEX_CACHE):
-                if e.get('id') == target_id:
-                    _BIBMATCH_INDEX_CACHE[i] = new_entry
-                    break
-        else:
-            _BIBMATCH_INDEX_CACHE.append(new_entry)
-    log(f'BIBMATCH INDEX: {"updated" if replaced else "appended"} entry {target_id}')
 
 
 def _maybe_regen_inventory(outcomes: list[EmailOutcome]):
