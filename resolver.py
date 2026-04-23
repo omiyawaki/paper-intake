@@ -109,9 +109,9 @@ _NONPUB_HOSTS = (
 # `<meta name="citation_doi">` tag. Most IRs populate this.
 import re as _re
 _IR_HOST_RE = _re.compile(
-    r'(?:\.(?:ac\.uk|edu)$|'
+    r'(?:\.(?:ac\.[a-z]{2,3}|edu\.[a-z]{2,3}|edu)$|'
     r'repository\.|pure\.|eprints\.|centaur\.|orcid\.|figshare\.|'
-    r'openrepository\.|dspace\.)',
+    r'openrepository\.|dspace\.|researchspace\.)',
     _re.IGNORECASE,
 )
 
@@ -203,7 +203,13 @@ def doi_from_url(url: str) -> tuple[Optional[str], Optional[str], bool]:
     if no pattern matches. verify_skip is True for entries that explicitly
     opt out of CrossRef round-trip verification (e.g., arXiv, where the URL
     -> DOI mapping is bijective and brand-new papers may not yet be ingested
-    by CrossRef)."""
+    by CrossRef).
+
+    Methods (entry.method):
+      - "url_pattern" (default): regex on URL, substitute into doi_template
+      - "fetch_citation_doi": fetch the URL and read <meta name="citation_doi">
+      - "crossref_pii": regex captures PII; look up via CrossRef alternative-id
+    """
     host = urllib.parse.urlparse(url).netloc.lower()
     for entry in load_publishers():
         if entry.get('status') == 'broken':
@@ -211,16 +217,79 @@ def doi_from_url(url: str) -> tuple[Optional[str], Optional[str], bool]:
         hc = entry.get('host_contains', '')
         if hc and hc not in host:
             continue
-        m = re.search(entry['url_pattern'], url)
-        if not m:
+        method = entry.get('method', 'url_pattern')
+        verify_skip = bool(entry.get('verify_skip', False))
+
+        if method == 'url_pattern':
+            m = re.search(entry['url_pattern'], url)
+            if not m:
+                continue
+            groups = (m.group(0),) + m.groups()
+            try:
+                doi = entry['doi_template'].format(*groups)
+            except (IndexError, KeyError):
+                continue
+            return doi, entry['name'], verify_skip
+
+        if method == 'fetch_citation_doi':
+            # Optional landing URL rewrite:
+            #   - landing_url_template: regex-based, substitutes url_pattern
+            #     captures into a new URL (e.g. OSTI /servlets/purl/<id>
+            #     → /pages/biblio/<id>, which is where the citation_doi
+            #     meta tag actually lives).
+            #   - url_strip_suffix: simpler, just trim from a substring
+            #     onward (e.g. trim "/pdf" to reach the abstract page).
+            fetch_url = url
+            lut = entry.get('landing_url_template')
+            if lut:
+                m = re.search(entry['url_pattern'], url)
+                if not m:
+                    continue
+                groups = (m.group(0),) + m.groups()
+                try:
+                    fetch_url = lut.format(*groups)
+                except (IndexError, KeyError):
+                    continue
+            else:
+                strip = entry.get('url_strip_suffix')
+                if strip and strip in fetch_url:
+                    fetch_url = fetch_url.split(strip, 1)[0]
+            doi = doi_from_page(fetch_url)
+            if doi:
+                return doi, entry['name'], verify_skip
             continue
-        groups = (m.group(0),) + m.groups()
-        try:
-            doi = entry['doi_template'].format(*groups)
-        except (IndexError, KeyError):
+
+        if method == 'crossref_pii':
+            m = re.search(entry['url_pattern'], url)
+            if not m:
+                continue
+            pii = m.group(1)
+            doi = doi_from_crossref_pii(pii)
+            if doi:
+                return doi, entry['name'], verify_skip
             continue
-        return doi, entry['name'], bool(entry.get('verify_skip', False))
+
     return None, None, False
+
+
+def doi_from_crossref_pii(pii: str, timeout: float = 10.0) -> Optional[str]:
+    """Map an Elsevier PII (e.g. S2666675826001463) to a DOI via CrossRef.
+
+    Elsevier's PDF URLs embed the PII but not the DOI; CrossRef indexes PII
+    as an alternative-id, so a filtered query resolves it without scraping.
+    """
+    params = {'filter': f'alternative-id:{pii}', 'rows': '1', 'select': 'DOI'}
+    api_url = 'https://api.crossref.org/works?' + urllib.parse.urlencode(params)
+    try:
+        req = urllib.request.Request(api_url, headers={
+            'User-Agent': 'paper-intake/0.1 (mailto:omiyawaki@icloud.com)'
+        })
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.load(r)
+    except Exception:
+        return None
+    items = data.get('message', {}).get('items', [])
+    return items[0].get('DOI') if items else None
 
 
 # ---------- CrossRef ----------
@@ -290,10 +359,15 @@ def doi_from_page(url: str, timeout: float = 10.0) -> Optional[str]:
             data = r.read(256_000)
     except Exception:
         return None
-    m = _CITATION_DOI_RE.search(data)
-    if not m:
-        return None
-    return m.group(1).decode('utf-8', 'replace').strip()
+    # Some publishers (e.g. techno-press.org) emit multiple citation_doi meta
+    # tags on one page, with an empty/whitespace content attribute preceding
+    # the real one. Skip blanks and return the first tag with a DOI-shaped
+    # value.
+    for m in _CITATION_DOI_RE.finditer(data):
+        val = m.group(1).decode('utf-8', 'replace').strip()
+        if val and re.match(r'10\.\d{4,9}/', val):
+            return val
+    return None
 
 
 def crossref_metadata(doi: str, timeout: float = 10.0) -> Optional[dict]:

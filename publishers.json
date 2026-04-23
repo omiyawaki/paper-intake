@@ -3,8 +3,11 @@
     "description": "Publisher URL patterns for DOI extraction. Entries are tried in order; first match wins. Edit this file when a publisher's URL format changes or to add a new publisher.",
     "fields": {
       "host_contains": "Substring that must appear in the URL's netloc for this entry to apply (cheap filter before regex).",
-      "url_pattern": "Regex applied to the full URL. Capture groups feed doi_template.",
-      "doi_template": "Python str.format template using {1}, {2}, ... for captured groups. Use {0} for the full match.",
+      "method": "url_pattern (default) | fetch_citation_doi | crossref_pii. url_pattern: regex-to-template. fetch_citation_doi: fetch the URL and parse the <meta name='citation_doi'> tag. crossref_pii: capture PII from URL (group 1), look up DOI via CrossRef alternative-id filter.",
+      "url_pattern": "Regex applied to the full URL. For url_pattern method, capture groups feed doi_template. For crossref_pii method, group 1 must be the PII. Not used for fetch_citation_doi.",
+      "doi_template": "Python str.format template using {1}, {2}, ... for captured groups. Use {0} for the full match. Only used for url_pattern method.",
+      "url_strip_suffix": "For fetch_citation_doi: if present, strip this substring and everything after from the URL before fetching (e.g. '/pdf' to land on the abstract page).",
+      "landing_url_template": "For fetch_citation_doi: optional str.format template evaluated against url_pattern captures to rewrite the URL before fetching. Use when the landing metadata lives at a different path than the alert URL (e.g. OSTI /servlets/purl/<id> -> /pages/biblio/<id>).",
       "status": "validated | provisional | broken",
       "last_verified": "YYYY-MM-DD — date a real sample from this publisher last round-tripped through CrossRef successfully.",
       "sample_url": "An example URL this entry was validated against.",
@@ -113,6 +116,50 @@
       "sample_url": "https://www.researchsquare.com/article/rs-9248956/latest.pdf",
       "sample_doi": "10.21203/rs.3.rs-9248956/v1",
       "notes": "Research Square. DOI format is 10.21203/rs.3.<rs-id>/v<N>. Template assumes v1 — if a paper has been revised, may need updating."
+    },
+    {
+      "name": "iop-science",
+      "host_contains": "iopscience.iop.org",
+      "url_pattern": "iopscience\\.iop\\.org/article/(10\\.1088/[^/?#]+/[^/?#]+)",
+      "doi_template": "{1}",
+      "status": "validated",
+      "last_verified": "2026-04-20",
+      "sample_url": "https://iopscience.iop.org/article/10.1088/1748-9326/ae5fab/pdf",
+      "sample_doi": "10.1088/1748-9326/ae5fab",
+      "notes": "IOP Publishing (ERL, etc.). DOI sits directly after /article/ as 10.1088/<jrnl-id>/<article-id>. The two [^/?#]+ segments stop before any trailing /pdf or /meta suffix."
+    },
+    {
+      "name": "osti-gov",
+      "host_contains": "osti.gov",
+      "method": "fetch_citation_doi",
+      "url_pattern": "osti\\.gov/(?:pages/)?(?:servlets/purl|pages/biblio|biblio)/(\\d+)",
+      "landing_url_template": "https://www.osti.gov/pages/biblio/{1}",
+      "status": "validated",
+      "last_verified": "2026-04-20",
+      "sample_url": "https://www.osti.gov/pages/servlets/purl/3029304",
+      "sample_doi": "10.1175/bams-d-24-0242.1",
+      "notes": "DOE's OSTI. Scholar links to /servlets/purl/<id> (the PDF) but the publisher DOI is only on the /pages/biblio/<id> landing page. Rewrite to the biblio URL and read citation_doi."
+    },
+    {
+      "name": "techno-press",
+      "host_contains": "techno-press.org",
+      "method": "fetch_citation_doi",
+      "status": "validated",
+      "last_verified": "2026-04-20",
+      "sample_url": "https://www.techno-press.org/content/?page=article&journal=was&volume=42&num=3&ordernum=1",
+      "sample_doi": "10.12989/was.2026.42.3.303",
+      "notes": "Techno-Press journals (Wind & Structures, Smart Structures & Systems, etc.). Article URLs have no DOI pattern, but pages include a <meta name='citation_doi'> tag."
+    },
+    {
+      "name": "sciencedirect-pii",
+      "host_contains": "sciencedirect.com",
+      "method": "crossref_pii",
+      "url_pattern": "sciencedirect\\.com/science/article/pii/([A-Z]\\d{15,17})",
+      "status": "validated",
+      "last_verified": "2026-04-20",
+      "sample_url": "https://www.sciencedirect.com/science/article/pii/S2666675826001463/pdf?md5=4f01f3080a5a393e4da57c8df1d370f1",
+      "sample_doi": "10.1016/j.xinn.2026.101399",
+      "notes": "Elsevier PDF URLs embed the PII but not the DOI. CrossRef indexes PII as an alternative identifier, so filter=alternative-id:<PII> returns the DOI. Pattern matches with or without the trailing /pdf segment."
     },
     {
       "name": "generic-doi-segment",

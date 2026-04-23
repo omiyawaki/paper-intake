@@ -9,6 +9,8 @@ feed_state.json
 
 # Intermediate / draft artifacts
 interests.md.draft*.md
+debug_*.py
+fix_dupes.py
 
 # User-facing email content (sensitive — Scholar alert .eml fixtures
 # contain author tracking IDs and full email envelopes from the user's

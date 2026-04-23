@@ -30,6 +30,8 @@ Two intake sources, one downstream pipeline:
   launchd.{out,err}.log    launchd-level stdout/stderr (env / path failures)
   failures.log             emails retained because of errors
   unknown_publishers.log   breadcrumbs for new publishers
+  pending_verify.json      queued DOI-verification retries
+  pending_verify_gaveup.json entries that exhausted retries
   mail_handler.log         Mail-rule-fired background worker output
   SETUP.md                 this file
 ```
@@ -132,9 +134,10 @@ For every message matching the rule, the worker classifies each paper link insid
 | duplicate            | no-op (skip — paper already in library)       |
 | abstract (EGU etc.)  | skip                                          |
 | unknown publisher    | **pause**: breadcrumb written, email retained |
-| verify failed        | skip with warning, email retained             |
+| verify failed (temporary CrossRef lag) | queue for retry, email deleted |
+| verify failed (all retries exhausted) | give up to manual review file |
 
-The email is moved to **Deleted Messages** only when every paper inside was handled cleanly (added / duplicate / skipped). Any failure leaves the email in the inbox and appends to `failures.log`.
+The email is moved to **Deleted Messages** only when every paper inside was handled cleanly (added / duplicate / skipped / queued for retry). Unknown-publisher and hard-failure cases leave the email in the inbox and append to `failures.log`.
 
 ## Supersession (preprint → journal merge)
 
