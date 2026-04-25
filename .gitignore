@@ -27,3 +27,7 @@ __pycache__/
 # Editor / OS metadata
 .idea/
 .vscode/
+
+# Append-only state for author follow-list proposals
+author_proposals.json
+decisions.jsonl

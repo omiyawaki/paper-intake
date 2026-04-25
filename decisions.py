@@ -24,8 +24,14 @@ NNW_PROCESSED_PATH = os.path.join(TOOL_DIR, 'nnw_processed.json')
 
 def log_decision(doi: str, user_decision: str, *, title: str = '',
                  filter_decision: str = '', filter_reason: str = '',
-                 source: str = ''):
-    """Append a (doi, user_verdict) record to decisions.jsonl."""
+                 source: str = '', authors: str = ''):
+    """Append a (doi, user_verdict) record to decisions.jsonl.
+
+    `authors` is the comma-separated author string from the review
+    queue / RSS feed. We also extract the first author into its own
+    `first_author` field so the author-proposal loop can count
+    lead-authorship signal without re-parsing the full list every time.
+    """
     entry = {
         'ts': datetime.now(timezone.utc).isoformat(timespec='seconds'),
         'doi': doi,
@@ -35,6 +41,11 @@ def log_decision(doi: str, user_decision: str, *, title: str = '',
         'reason': filter_reason,
         'source': source,             # how decision was captured
     }
+    if authors:
+        entry['authors'] = authors
+        first = authors.split(',')[0].strip()
+        if first:
+            entry['first_author'] = first
     with open(DECISIONS_PATH, 'a') as f:
         f.write(json.dumps(entry) + '\n')
 
