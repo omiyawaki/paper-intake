@@ -669,6 +669,8 @@ def _start_state_watcher() -> None:
     paths = [
         pdf_backlog.BACKLOG_PATH,
         Path(__file__).parent / 'review_queue.md',
+        Path(__file__).parent / 'decisions.jsonl',
+        Path(__file__).parent / 'author_proposals.json',
     ]
     last: dict[Path, float] = {}
 
