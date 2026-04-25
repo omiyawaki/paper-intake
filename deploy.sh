@@ -7,6 +7,7 @@ DEST="mm:tools/paper_intake/"
 SRC="$(dirname "$0")/"
 
 rsync -av \
+    --exclude='mb_server.py' \
     --include='*.py' \
     --include='README.md' \
     --include='SETUP.md' \
