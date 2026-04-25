@@ -1,0 +1,980 @@
+#!/usr/bin/env python3
+"""HTTP server that renders the paper_intake PDF backlog and accepts
+drag-and-drop uploads to attach PDFs.
+
+Runs as a KeepAlive LaunchAgent on mm. Binds 0.0.0.0:8765 so the email
+link works whether clicked from mm itself or any host reachable over
+LAN or Tailscale.
+
+Routes:
+  GET  /             — rendered HTML list + drop zones
+  GET  /pdf-backlog  — alias
+  GET  /health       — liveness probe
+  POST /attach       — multipart form: file=<pdf>, citekey=<optional>
+                       If citekey present: force-attach to that entry.
+                       Else: extract DOI from first pages, match against
+                       backlog, attach if matched.
+
+Security posture: read-only listing + upload endpoint. No auth. Binds
+to all interfaces, but mm lives behind the user's LAN + Tailscale, and
+the backlog JSON has no secrets. Uploads are capped at 50 MB and must
+pass a %PDF- magic-byte check before we'll run them through pdftotext
+or glean.
+"""
+from __future__ import annotations
+
+import html as _html
+import http.server
+import json
+import os
+import re
+import socketserver
+import subprocess
+import sys
+import tempfile
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+import pdf_backlog
+import review_queue
+import decisions as decisions_log
+import author_proposals
+
+WORKER_PY = str(Path(__file__).parent / 'worker.py')
+
+
+def _entry_for_doi(doi: str) -> dict:
+    """Find the review-queue entry for a DOI (case-insensitive). Returns
+    {} if not present — used to source title + filter reasoning when
+    logging the user's decision."""
+    if not doi:
+        return {}
+    target = doi.lower()
+    for e in review_queue.parse():
+        if (e.get('doi') or '').lower() == target:
+            return e
+    return {}
+
+PORT = 8765
+BIND = '0.0.0.0'
+
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB ceiling
+UPLOAD_DIR = Path('/tmp/paper_intake_uploads')
+UPLOAD_DIR.mkdir(exist_ok=True)
+
+PDFTOTEXT = '/opt/homebrew/bin/pdftotext'
+GLEAN_PYTHON = str(Path.home() / 'tools' / 'glean' / '.venv' / 'bin' / 'python')
+
+DOI_REGEX = re.compile(r'\b10\.\d{4,9}/[-._;()/:A-Z0-9]+', re.IGNORECASE)
+
+
+# ---------- CSS ----------
+
+THEME_CSS = """
+  body {
+    margin: 0; padding: 24px 16px;
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text',
+                 'Helvetica Neue', Arial, sans-serif;
+    font-size: 14px; line-height: 1.5;
+  }
+  .wrap { max-width: 900px; margin: 0 auto; }
+  h1 { font-size: 20px; font-weight: 600; margin: 0 0 4px 0; }
+  .t-default { color: #1f1f1f; }
+  .t-muted { color: #6e6e73; }
+  .link, a.link { color: #0066cc; text-decoration: none; }
+  .link:hover, a.link:hover { text-decoration: underline; }
+  .chip { background: rgba(127,127,127,0.12); border-radius: 4px; }
+
+  .pill-warn { background: #b8570f; color: #fff;
+               display: inline-block; padding: 3px 10px;
+               border-radius: 12px; font-size: 12px; font-weight: 600; }
+  .pill-ok { background: #1f883d; color: #fff;
+             display: inline-block; padding: 3px 10px;
+             border-radius: 12px; font-size: 12px; font-weight: 600; }
+
+  .dropzone {
+    border: 2px dashed rgba(127,127,127,0.4);
+    border-radius: 10px;
+    padding: 24px 16px;
+    margin: 18px 0;
+    text-align: center;
+    transition: all 0.12s ease;
+    color: #6e6e73;
+    font-size: 13px;
+  }
+  .dropzone.drag-over {
+    border-color: #1f883d;
+    background: rgba(31,136,61,0.08);
+    color: #1f883d;
+  }
+
+  .entry {
+    padding: 14px 12px;
+    border: 1px solid rgba(127,127,127,0.18);
+    border-radius: 8px;
+    margin: 8px 0;
+    transition: all 0.12s ease;
+  }
+  .entry.drag-over {
+    border-color: #1f883d;
+    background: rgba(31,136,61,0.08);
+  }
+  .title { font-weight: 600; font-size: 15px; line-height: 1.3; }
+  .meta { margin-top: 6px; font-size: 12px; }
+  .mono { font-family: 'SF Mono', Monaco, Consolas, monospace; }
+  .mono-small {
+    font-family: 'SF Mono', Monaco, Consolas, monospace;
+    font-size: 11px; padding: 1px 6px;
+  }
+  code.cmd {
+    display: block; padding: 8px 10px; margin-top: 6px;
+    font-family: 'SF Mono', Monaco, Consolas, monospace;
+    font-size: 12px; background: rgba(127,127,127,0.10);
+    border-radius: 6px; white-space: pre-wrap; word-break: break-all;
+  }
+
+  #toast {
+    position: fixed; top: 16px; right: 16px;
+    min-width: 260px; max-width: 480px;
+    padding: 10px 14px;
+    border-radius: 8px;
+    font-size: 13px; font-weight: 500;
+    box-shadow: 0 4px 14px rgba(0,0,0,0.15);
+    opacity: 0; transform: translateY(-6px);
+    transition: opacity 0.18s ease, transform 0.18s ease;
+    pointer-events: none;
+    z-index: 100;
+  }
+  #toast.show { opacity: 1; transform: translateY(0); }
+  #toast.ok   { background: #1f883d; color: #fff; }
+  #toast.err  { background: #c72c1c; color: #fff; }
+  #toast.info { background: #5f6368; color: #fff; }
+
+  .progress {
+    margin-top: 10px;
+    height: 22px;
+    background: rgba(127,127,127,0.18);
+    border-radius: 11px;
+    overflow: hidden;
+    position: relative;
+  }
+  .progress-bar {
+    height: 100%;
+    background: #0066cc;
+    width: 0%;
+    transition: width 0.12s linear;
+  }
+  .progress-bar.indeterminate {
+    width: 100% !important;
+    background: linear-gradient(90deg,
+      rgba(0,102,204,0.55) 0%,
+      #0066cc 50%,
+      rgba(0,102,204,0.55) 100%);
+    background-size: 200% 100%;
+    animation: indet-slide 1.1s linear infinite;
+  }
+  .progress-bar.ok   { background: #1f883d !important; }
+  .progress-bar.err  { background: #c72c1c !important; }
+  .progress-text {
+    position: absolute; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 11px; font-weight: 600;
+    color: #fff;
+    text-shadow: 0 1px 2px rgba(0,0,0,0.35);
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+    padding: 0 8px;
+    pointer-events: none;
+  }
+  @keyframes indet-slide {
+    0%   { background-position: 200% 0; }
+    100% { background-position: -200% 0; }
+  }
+
+  @media (prefers-color-scheme: dark) {
+    body { background: #1c1c1e; }
+    .t-default { color: #e8eaed !important; }
+    .t-muted { color: #aeaeb2 !important; }
+    .link, a.link { color: #0a84ff !important; }
+    .chip { background: rgba(200,200,200,0.18) !important; }
+    .entry { border-color: rgba(200,200,200,0.18) !important; }
+    .dropzone { border-color: rgba(200,200,200,0.3) !important; color: #aeaeb2 !important; }
+    code.cmd { background: rgba(200,200,200,0.10) !important; }
+
+    .pill-warn { background: #ff9f0a !important; color: #1c1c1e !important; }
+    .pill-ok   { background: #30d158 !important; color: #1c1c1e !important; }
+
+    .dropzone.drag-over {
+      border-color: #30d158 !important;
+      background: rgba(48,209,88,0.12) !important;
+      color: #30d158 !important;
+    }
+    .entry.drag-over {
+      border-color: #30d158 !important;
+      background: rgba(48,209,88,0.10) !important;
+    }
+
+    #toast.ok  { background: #30d158 !important; color: #1c1c1e !important; }
+    #toast.err { background: #ff453a !important; color: #ffffff !important; }
+    #toast.info { background: #8e8e93 !important; color: #1c1c1e !important; }
+
+    .progress { background: rgba(200,200,200,0.18) !important; }
+    .progress-bar { background: #0a84ff !important; }
+    .progress-bar.indeterminate {
+      background: linear-gradient(90deg,
+        rgba(10,132,255,0.55) 0%,
+        #0a84ff 50%,
+        rgba(10,132,255,0.55) 100%) !important;
+      background-size: 200% 100% !important;
+    }
+    .progress-bar.ok  { background: #30d158 !important; }
+    .progress-bar.err { background: #ff453a !important; }
+  }
+"""
+
+DROP_JS = """
+(function() {
+  const toast = document.getElementById('toast');
+  function showToast(msg, kind) {
+    toast.textContent = msg;
+    toast.className = 'show ' + (kind || 'info');
+    setTimeout(() => { toast.className = (kind || 'info'); }, 4200);
+  }
+  function prevent(e) { e.preventDefault(); e.stopPropagation(); }
+
+  function humanBytes(n) {
+    if (n < 1024) return n + ' B';
+    if (n < 1024*1024) return (n / 1024).toFixed(0) + ' KB';
+    return (n / 1048576).toFixed(1) + ' MB';
+  }
+
+  // Create (or reuse) a progress bar inside the given target element.
+  function ensureProgressEl(targetEl) {
+    let p = targetEl.querySelector('.progress');
+    if (p) return p;
+    p = document.createElement('div');
+    p.className = 'progress';
+    p.innerHTML = '<div class="progress-bar"></div><div class="progress-text"></div>';
+    targetEl.appendChild(p);
+    return p;
+  }
+  function setProgress(p, pct, text, klass) {
+    const bar = p.querySelector('.progress-bar');
+    const txt = p.querySelector('.progress-text');
+    bar.className = 'progress-bar' + (klass ? ' ' + klass : '');
+    if (pct != null) bar.style.width = pct + '%';
+    txt.textContent = text || '';
+  }
+  function clearProgress(p) {
+    if (p && p.parentNode) p.parentNode.removeChild(p);
+  }
+
+  function upload(file, citekey, targetEl) {
+    if (!file || !/\\.pdf$/i.test(file.name)) {
+      showToast('Not a PDF: ' + (file ? file.name : '(no file)'), 'err');
+      return;
+    }
+    const progressEl = ensureProgressEl(targetEl);
+    setProgress(progressEl, 0, 'Uploading ' + humanBytes(file.size) + '…');
+
+    const fd = new FormData();
+    fd.append('file', file);
+    if (citekey) fd.append('citekey', citekey);
+
+    const xhr = new XMLHttpRequest();
+    xhr.upload.onprogress = (e) => {
+      if (!e.lengthComputable) return;
+      const pct = (e.loaded / e.total) * 100;
+      setProgress(progressEl, pct,
+        'Uploading ' + Math.round(pct) + '% · ' +
+        humanBytes(e.loaded) + ' / ' + humanBytes(e.total));
+    };
+    xhr.upload.onload = () => {
+      // Body sent; server is now extracting DOI + attaching.
+      setProgress(progressEl, 100, 'Processing…', 'indeterminate');
+    };
+    xhr.onload = () => {
+      let j = {};
+      try { j = JSON.parse(xhr.responseText); } catch (_) {}
+      if (j.ok) {
+        setProgress(progressEl, 100, 'Attached to ' + j.citekey + ' ✓', 'ok');
+        showToast('Attached to ' + j.citekey + ' ✓', 'ok');
+        setTimeout(() => location.reload(), 900);
+        return;
+      }
+      let msg;
+      if (j.error === 'unmatched' && j.extracted_doi) {
+        msg = 'No backlog entry matches DOI ' + j.extracted_doi +
+              '. Drop on a specific entry to force-attach.';
+      } else if (j.error === 'no_doi') {
+        msg = 'No DOI found in this PDF. Drop on a specific entry to attach manually.';
+      } else if (j.error === 'truncated_upload') {
+        msg = 'Upload truncated (' + j.detail + '). Retry — probably a stall.';
+      } else if (j.error === 'incomplete_multipart') {
+        msg = 'Upload incomplete. Retry — the browser closed the request early.';
+      } else if (j.error === 'not_a_pdf') {
+        msg = 'File is not a valid PDF.';
+      } else {
+        msg = 'Attach failed: ' + (j.detail || j.error || 'unknown');
+      }
+      setProgress(progressEl, 100, msg, 'err');
+      showToast(msg, 'err');
+      setTimeout(() => clearProgress(progressEl), 6000);
+    };
+    xhr.onerror = () => {
+      setProgress(progressEl, 100, 'Upload failed (network)', 'err');
+      showToast('Upload failed: network error', 'err');
+      setTimeout(() => clearProgress(progressEl), 6000);
+    };
+    xhr.onabort = () => {
+      setProgress(progressEl, 100, 'Upload aborted', 'err');
+      setTimeout(() => clearProgress(progressEl), 4000);
+    };
+    xhr.open('POST', '/attach');
+    xhr.send(fd);
+  }
+
+  // Global dropzone: auto-match by DOI
+  const gz = document.getElementById('drop-global');
+  if (gz) {
+    ['dragenter','dragover'].forEach(evt => gz.addEventListener(evt, e => {
+      prevent(e); gz.classList.add('drag-over');
+    }));
+    ['dragleave','dragend','drop'].forEach(evt => gz.addEventListener(evt, e => {
+      gz.classList.remove('drag-over');
+    }));
+    gz.addEventListener('drop', e => {
+      prevent(e);
+      const f = e.dataTransfer.files[0];
+      upload(f, null, gz);
+    });
+  }
+
+  // Per-entry dropzones: force attach to that citekey
+  document.querySelectorAll('.entry').forEach(el => {
+    const ck = el.dataset.citekey;
+    if (!ck) return;
+    ['dragenter','dragover'].forEach(evt => el.addEventListener(evt, e => {
+      prevent(e); el.classList.add('drag-over');
+    }));
+    ['dragleave','dragend','drop'].forEach(evt => el.addEventListener(evt, e => {
+      el.classList.remove('drag-over');
+    }));
+    el.addEventListener('drop', e => {
+      prevent(e);
+      const f = e.dataTransfer.files[0];
+      upload(f, ck, el);
+    });
+  });
+
+  // Swallow drops landing anywhere else so the browser doesn't navigate.
+  window.addEventListener('dragover', e => e.preventDefault());
+  window.addEventListener('drop', e => e.preventDefault());
+})();
+"""
+
+
+# ---------- rendering ----------
+
+def _esc(s: str) -> str:
+    return _html.escape(s or '', quote=True)
+
+
+def _doi_link(doi: str) -> str:
+    if not doi:
+        return ''
+    if doi.startswith('10.'):
+        return f'https://doi.org/{doi}'
+    return ''
+
+
+def _format_age(iso_ts: str) -> str:
+    if not iso_ts:
+        return ''
+    try:
+        dt = datetime.strptime(iso_ts, '%Y-%m-%dT%H:%M:%SZ').replace(
+            tzinfo=timezone.utc)
+    except ValueError:
+        return ''
+    delta = datetime.now(timezone.utc) - dt
+    days = delta.days
+    if days <= 0:
+        hours = delta.seconds // 3600
+        return f'{hours}h ago' if hours else 'just now'
+    if days < 7:
+        return f'{days}d ago'
+    if days < 60:
+        return f'{days // 7}w ago'
+    return f'{days // 30}mo ago'
+
+
+def _entry_html(e: dict) -> str:
+    title = _esc(e.get('title') or '(no title)')
+    doi = e.get('doi') or ''
+    citekey = e.get('citekey') or ''
+    tried = e.get('tried') or []
+    added_at = e.get('added_at') or ''
+
+    doi_url = _doi_link(doi)
+    title_html = (
+        f'<a href="{_esc(doi_url)}" target="_blank" class="link t-default">{title}</a>'
+        if doi_url else title
+    )
+
+    chips = []
+    if doi:
+        chips.append(
+            f'<span class="chip mono-small">'
+            f'<a href="{_esc(doi_url)}" target="_blank" class="link">'
+            f'{_esc(doi)}</a></span>'
+        )
+    if citekey:
+        chips.append(
+            f'<span class="t-muted" style="margin-left:10px;">'
+            f'citekey <span class="mono">{_esc(citekey)}</span></span>'
+        )
+    if added_at:
+        chips.append(
+            f'<span class="t-muted" style="margin-left:10px;">'
+            f'queued {_esc(_format_age(added_at))}</span>'
+        )
+    if tried:
+        chips.append(
+            f'<span class="t-muted" style="margin-left:10px;">'
+            f'tried: {_esc(", ".join(tried))}</span>'
+        )
+
+    return (
+        f'<div class="entry" data-citekey="{_esc(citekey)}" data-doi="{_esc(doi)}">'
+        f'<div class="title">{title_html}</div>'
+        f'<div class="meta">{"".join(chips)}</div>'
+        f'<div class="t-muted" style="margin-top:6px;font-size:11px;">'
+        f'Drop a PDF here to attach it to this entry.</div>'
+        f'</div>'
+    )
+
+
+def render_page() -> str:
+    entries = pdf_backlog.list_entries()
+    n = len(entries)
+    host = _esc('mini')
+
+    if n == 0:
+        body_inner = (
+            '<div style="margin-top:24px;">'
+            '<span class="pill-ok">✓ 0</span>'
+            '<span class="t-muted" style="margin-left:10px;">'
+            'Backlog is empty. paper_intake has fetched every PDF it added.'
+            '</span></div>'
+        )
+    else:
+        pill = f'<span class="pill-warn">⚠ {n}</span>'
+        intro = (
+            f'<div style="margin-top:6px;margin-bottom:6px;">'
+            f'{pill}'
+            f'<span class="t-muted" style="margin-left:10px;">'
+            f'paper(s) added to glean but still need a PDF. Drop on the '
+            f'zone below for auto-match by DOI, or on a specific entry '
+            f'to force-attach.'
+            f'</span></div>'
+        )
+        global_zone = (
+            '<div id="drop-global" class="dropzone">'
+            'Drop a PDF here — we\'ll extract the DOI and attach it to the '
+            'matching backlog entry.'
+            '</div>'
+        )
+        body_inner = intro + global_zone + ''.join(_entry_html(e) for e in entries)
+
+    now = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<meta name="supported-color-schemes" content="light dark">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>paper_intake — PDF backlog</title>
+<style>{THEME_CSS}</style>
+</head>
+<body>
+<div id="toast"></div>
+<div class="wrap">
+  <h1 class="t-default">paper_intake — PDF backlog</h1>
+  <div class="t-muted" style="font-size:12px;">
+    Host {host} · rendered {_esc(now)} · served by pdf_backlog_server.py
+  </div>
+  {body_inner}
+  <div class="t-muted" style="margin-top:40px;font-size:11px;">
+    Data source: <span class="mono">~/tools/paper_intake/pdf_backlog.json</span>.
+    Page reloads from disk on every request. Reconciled against glean on every digest run.
+  </div>
+</div>
+<script>{DROP_JS}</script>
+</body>
+</html>
+"""
+
+
+# ---------- upload handling ----------
+
+def _parse_multipart_file(body: bytes, boundary: str) -> tuple[bytes, str, str]:
+    """Extract the first file part from a multipart/form-data body and
+    any 'citekey' form field. Returns (file_bytes, filename, citekey).
+
+    Minimal parser tuned for this server's single-file upload shape —
+    not a general multipart implementation. Raises ValueError on
+    malformed input.
+    """
+    boundary_bytes = ('--' + boundary).encode('utf-8')
+    parts = body.split(boundary_bytes)
+    file_bytes = b''
+    filename = ''
+    citekey = ''
+    for p in parts:
+        if not p or p in (b'--\r\n', b'--'):
+            continue
+        # Each part: CRLF headers CRLF CRLF body CRLF
+        if p.startswith(b'\r\n'):
+            p = p[2:]
+        hdr_end = p.find(b'\r\n\r\n')
+        if hdr_end < 0:
+            continue
+        headers_raw = p[:hdr_end].decode('utf-8', errors='replace')
+        part_body = p[hdr_end + 4:]
+        # Strip trailing CRLF before the next boundary.
+        if part_body.endswith(b'\r\n'):
+            part_body = part_body[:-2]
+        # Identify part by Content-Disposition.
+        cd = ''
+        for line in headers_raw.splitlines():
+            if line.lower().startswith('content-disposition:'):
+                cd = line
+                break
+        if not cd:
+            continue
+        name_m = re.search(r'name="([^"]+)"', cd)
+        fn_m = re.search(r'filename="([^"]*)"', cd)
+        if not name_m:
+            continue
+        name = name_m.group(1)
+        if name == 'file' and fn_m:
+            file_bytes = part_body
+            filename = fn_m.group(1)
+        elif name == 'citekey':
+            citekey = part_body.decode('utf-8', errors='replace').strip()
+    if not file_bytes:
+        raise ValueError('no file part in multipart body')
+    return file_bytes, filename, citekey
+
+
+def _extract_doi(pdf_path: Path) -> str:
+    """Run pdftotext over the whole document and return the first DOI
+    match. Empty string on failure.
+
+    We scan every page rather than just the front matter because
+    publishers tuck the DOI in different places — AMS journals
+    sometimes bury it below a long abstract; others put it only in
+    the footer of page 1; a few only show it on the last page.
+    """
+    try:
+        r = subprocess.run(
+            [PDFTOTEXT, str(pdf_path), '-'],
+            capture_output=True, text=True, timeout=30,
+        )
+    except Exception:
+        return ''
+    if r.returncode != 0:
+        return ''
+    m = DOI_REGEX.search(r.stdout)
+    if not m:
+        return ''
+    doi = m.group(0).rstrip('.,;)')
+    return doi
+
+
+def _glean_attach(citekey: str, pdf_path: Path) -> tuple[bool, str]:
+    """Attach a PDF to a glean record. Uses --move so the temp file is
+    deleted after a successful copy. Returns (ok, detail)."""
+    try:
+        r = subprocess.run(
+            [GLEAN_PYTHON, '-m', 'glean.cli', 'attach',
+             '--move', citekey, str(pdf_path)],
+            capture_output=True, text=True, timeout=60,
+        )
+    except Exception as e:
+        return False, f'subprocess error: {e}'
+    if r.returncode == 0:
+        return True, (r.stdout.strip() or 'ok')
+    return False, (r.stderr.strip() or f'glean rc={r.returncode}')
+
+
+# ---------- HTTP ----------
+
+class Handler(http.server.BaseHTTPRequestHandler):
+
+    def _json(self, status: int, body: dict) -> None:
+        payload = json.dumps(body).encode('utf-8')
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def do_GET(self):
+        if self.path in ('/', '/index.html', '/pdf-backlog', '/pdf-backlog/'):
+            body = render_page().encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == '/health':
+            self._json(200, {'ok': True, 'count': pdf_backlog.count()})
+        elif self.path == '/api/backlog':
+            # Read-only JSON feed consumed by the mb-side local UI server.
+            # Tailnet-only; no auth. Kept cheap (a few KB) so the mb page
+            # can poll every 10s without thinking about caching.
+            self._json(200, {
+                'count': pdf_backlog.count(),
+                'entries': pdf_backlog.list_entries(),
+            })
+        elif self.path == '/api/author-proposals':
+            try:
+                items = author_proposals.pending()
+            except Exception as e:
+                return self._json(500, {'error': f'compute failed: {e}'})
+            self._json(200, {'count': len(items), 'entries': items})
+        elif self.path == '/api/review-queue':
+            # The "maybes" the worker queued for manual decision. mb's
+            # backlog page renders these above the PDF backlog with
+            # Add / Skip buttons.
+            try:
+                entries = review_queue.parse()
+            except Exception as e:
+                return self._json(500, {'error': f'parse failed: {e}'})
+            self._json(200, {'count': len(entries), 'entries': entries})
+        elif self.path.startswith('/api/intake-status'):
+            # Lightweight per-file status probe. mb's UI polls this every
+            # few seconds after a drop so the user sees real phase
+            # transitions ("syncing", "processing", "attached") instead
+            # of the static "will attach in ~1 min" we used to ship.
+            from urllib.parse import urlparse as _urlparse, parse_qs as _qs
+            qs = _qs(_urlparse(self.path).query)
+            fn = (qs.get('filename', ['']) or [''])[0]
+            if not fn:
+                return self._json(400, {'error': 'missing filename'})
+            from pathlib import Path as _Path
+            intake = _Path.home() / 'Documents' / 'glean' / 'intake'
+            in_intake = (intake / fn).exists()
+            in_unmatched = (intake / 'unmatched' / fn).exists()
+            self._json(200, {
+                'filename': fn,
+                'in_intake': in_intake,
+                'in_unmatched': in_unmatched,
+                'backlog_count': pdf_backlog.count(),
+            })
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def _log_event(self, msg: str) -> None:
+        sys.stderr.write(
+            f'[{datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}] '
+            f'{self.client_address[0]} ATTACH {msg}\n'
+        )
+        sys.stderr.flush()
+
+    def _read_body_form(self) -> dict:
+        """Read application/x-www-form-urlencoded body into a dict.
+        Used by the lightweight review-queue action endpoints."""
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+        except ValueError:
+            length = 0
+        body = self.rfile.read(length).decode('utf-8') if length else ''
+        from urllib.parse import parse_qs
+        return {k: (v[0] if v else '')
+                for k, v in parse_qs(body, keep_blank_values=True).items()}
+
+    def _log_review_decision(self, doi: str, user_decision: str,
+                             entry: dict, source: str) -> bool:
+        """Append a structured decision record so the relevance filter's
+        few-shot prompt picks it up on the next classification (see
+        relevance_filter._recent_decisions_block).
+
+        Skipped if `entry` is empty — that means the DOI wasn't in the
+        review queue (stale POST, smoke test, race), and we don't want
+        synthetic noise polluting the few-shot examples.
+
+        We source filter context from the review-queue entry directly —
+        the legacy lookup_filter_verdict() relies on nnw_processed.json
+        which custom_poller never populated, so it always returned None
+        and the loop silently never closed.
+        """
+        if not entry:
+            return False
+        try:
+            decisions_log.log_decision(
+                doi=doi,
+                user_decision=user_decision,
+                title=entry.get('title', ''),
+                filter_decision='maybe',
+                filter_reason=entry.get('reasoning', ''),
+                source=source,
+                authors=entry.get('authors', ''),
+            )
+            return True
+        except Exception as e:
+            self._log_event(f'decision log failed for {doi}: {e}')
+            return False
+
+    def _review_action_add(self, doi: str) -> dict:
+        """Invoke worker.py --add for the chosen DOI, then strip the
+        entry from review_queue.md and log the decision."""
+        if not doi:
+            return {'ok': False, 'error': 'missing doi'}
+        # Snapshot the queue entry before mutating anything — we need
+        # title + reasoning for the decisions log even after the entry
+        # is gone.
+        entry = _entry_for_doi(doi)
+        try:
+            r = subprocess.run(
+                ['/usr/bin/python3', WORKER_PY, '--add', doi],
+                capture_output=True, text=True, timeout=120,
+            )
+        except Exception as e:
+            return {'ok': False, 'error': 'worker exec failed', 'detail': str(e)}
+        if r.returncode != 0:
+            return {
+                'ok': False, 'error': 'worker_failed',
+                'rc': r.returncode,
+                'detail': (r.stderr or r.stdout).strip()[:600],
+            }
+        try:
+            removed = review_queue.remove_by_doi(doi)
+        except Exception as e:
+            removed = False
+            self._log_event(f'review remove failed for {doi}: {e}')
+        logged = self._log_review_decision(doi, 'save', entry, 'webui-add')
+        return {
+            'ok': True,
+            'doi': doi,
+            'removed_from_queue': removed,
+            'worker_output': (r.stdout or '').strip()[:600],
+            'decision_logged': logged,
+        }
+
+    def _review_action_skip(self, doi: str) -> dict:
+        if not doi:
+            return {'ok': False, 'error': 'missing doi'}
+        entry = _entry_for_doi(doi)
+        try:
+            removed = review_queue.remove_by_doi(doi)
+        except Exception as e:
+            return {'ok': False, 'error': 'remove failed', 'detail': str(e)}
+        logged = self._log_review_decision(doi, 'skip', entry, 'webui-skip')
+        return {
+            'ok': True,
+            'doi': doi,
+            'removed_from_queue': removed,
+            'decision_logged': logged,
+        }
+
+    def do_POST(self):
+        if self.path == '/api/review/add':
+            form = self._read_body_form()
+            return self._json(200, self._review_action_add(form.get('doi', '')))
+        if self.path == '/api/review/skip':
+            form = self._read_body_form()
+            return self._json(200, self._review_action_skip(form.get('doi', '')))
+        if self.path == '/api/author/follow':
+            form = self._read_body_form()
+            author = form.get('author', '').strip()
+            if not author:
+                return self._json(400, {'ok': False, 'error': 'missing author'})
+            try:
+                ok = author_proposals.follow(author)
+            except Exception as e:
+                return self._json(500, {'ok': False, 'error': str(e)})
+            return self._json(200, {'ok': ok, 'author': author,
+                                    'detail': 'appended to interests_context.md'
+                                              if ok else 'follow section not found'})
+        if self.path == '/api/author/dismiss':
+            form = self._read_body_form()
+            author = form.get('author', '').strip()
+            if not author:
+                return self._json(400, {'ok': False, 'error': 'missing author'})
+            try:
+                ok = author_proposals.dismiss(author)
+            except Exception as e:
+                return self._json(500, {'ok': False, 'error': str(e)})
+            return self._json(200, {'ok': True, 'author': author,
+                                    'newly_dismissed': ok})
+        if self.path != '/attach':
+            self.send_response(404)
+            self.end_headers()
+            return
+
+        ctype = self.headers.get('Content-Type', '')
+        if not ctype.startswith('multipart/form-data'):
+            return self._json(400, {'ok': False, 'error': 'expected multipart/form-data'})
+        m = re.search(r'boundary=([^;]+)', ctype)
+        if not m:
+            return self._json(400, {'ok': False, 'error': 'missing multipart boundary'})
+        boundary = m.group(1).strip().strip('"')
+
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+        except ValueError:
+            length = 0
+        if length <= 0 or length > MAX_UPLOAD_BYTES:
+            return self._json(413, {'ok': False, 'error': 'payload too large or missing'})
+
+        body = self.rfile.read(length)
+        if len(body) != length:
+            # Client disconnected mid-upload (slow link, browser timeout,
+            # curl --max-time hit). Without this guard we'd parse a
+            # truncated multipart body and silently treat the partial PDF
+            # as a malformed input — confusing to debug.
+            self._log_event(
+                f'reject truncated content_length={length} received={len(body)}'
+            )
+            return self._json(400, {
+                'ok': False,
+                'error': 'truncated_upload',
+                'detail': f'expected {length} bytes, received {len(body)}',
+            })
+        # Multipart bodies end with a closing boundary (`--boundary--`).
+        # If it's missing the client didn't finish sending — reject the
+        # same way so we don't feed a half-PDF to pdftotext.
+        closing = ('--' + boundary + '--').encode('utf-8')
+        if closing not in body:
+            self._log_event(
+                f'reject missing_closing_boundary content_length={length}'
+            )
+            return self._json(400, {
+                'ok': False,
+                'error': 'incomplete_multipart',
+                'detail': 'multipart body missing closing boundary',
+            })
+        try:
+            file_bytes, filename, citekey = _parse_multipart_file(body, boundary)
+        except ValueError as e:
+            return self._json(400, {'ok': False, 'error': 'bad multipart', 'detail': str(e)})
+
+        if not file_bytes.startswith(b'%PDF-'):
+            self._log_event(f'reject filename={filename!r} bytes={len(file_bytes)} not_a_pdf')
+            return self._json(400, {'ok': False, 'error': 'not_a_pdf',
+                                    'detail': 'missing %PDF- magic bytes'})
+
+        tmp_path = UPLOAD_DIR / f'{uuid.uuid4().hex}.pdf'
+        with open(tmp_path, 'wb') as f:
+            f.write(file_bytes)
+        self._log_event(
+            f'received filename={filename!r} bytes={len(file_bytes)} '
+            f'citekey_override={citekey!r}'
+        )
+
+        # Resolve target citekey. Explicit form field wins; otherwise
+        # derive from DOI extracted from the PDF.
+        target_ck = citekey.strip()
+        extracted_doi = ''
+        target_doi = ''
+        if not target_ck:
+            extracted_doi = _extract_doi(tmp_path)
+            self._log_event(f'extracted_doi={extracted_doi!r}')
+            if not extracted_doi:
+                self._log_event('result=no_doi')
+                try: tmp_path.unlink()
+                except Exception: pass
+                return self._json(200, {'ok': False, 'error': 'no_doi',
+                                        'filename': filename})
+            data = pdf_backlog._load()
+            key = extracted_doi.lower()
+            if key not in data:
+                self._log_event(
+                    f'result=unmatched backlog_keys={sorted(data.keys())}'
+                )
+                try: tmp_path.unlink()
+                except Exception: pass
+                return self._json(200, {'ok': False, 'error': 'unmatched',
+                                        'extracted_doi': extracted_doi,
+                                        'filename': filename})
+            entry = data[key]
+            target_ck = entry.get('citekey') or ''
+            target_doi = entry.get('doi') or ''
+            if not target_ck:
+                self._log_event(f'result=no_citekey entry_key={key}')
+                try: tmp_path.unlink()
+                except Exception: pass
+                return self._json(200, {'ok': False, 'error': 'no_citekey',
+                                        'extracted_doi': extracted_doi,
+                                        'detail': 'backlog entry has no citekey'})
+        else:
+            # Citekey override — look up the DOI for the later remove() call.
+            for k, entry in pdf_backlog._load().items():
+                if (entry.get('citekey') or '').lower() == target_ck.lower():
+                    target_doi = entry.get('doi') or ''
+                    break
+
+        ok, detail = _glean_attach(target_ck, tmp_path)
+        # On success the --move flag already deleted the temp file; on
+        # failure we tidy up ourselves so /tmp doesn't accumulate.
+        if not ok:
+            self._log_event(f'result=attach_failed citekey={target_ck} detail={detail!r}')
+            try: tmp_path.unlink()
+            except Exception: pass
+            return self._json(200, {'ok': False, 'error': 'attach_failed',
+                                    'detail': detail, 'citekey': target_ck})
+        self._log_event(f'result=ok citekey={target_ck} doi={target_doi}')
+
+        # Drop the entry from the backlog. Match by DOI if we have it,
+        # else by citekey scan.
+        if target_doi:
+            pdf_backlog.remove(target_doi)
+        else:
+            data = pdf_backlog._load()
+            for k, entry in list(data.items()):
+                if (entry.get('citekey') or '').lower() == target_ck.lower():
+                    pdf_backlog.remove(entry.get('doi') or k)
+                    break
+
+        return self._json(200, {'ok': True,
+                                'citekey': target_ck,
+                                'doi': target_doi,
+                                'extracted_doi': extracted_doi,
+                                'detail': detail})
+
+    def log_message(self, fmt, *args):
+        # Log everything except HEALTH probes and 200 on "/" (renders),
+        # which would otherwise dominate the log once the page polls.
+        msg = fmt % args if args else fmt
+        if '/health' in msg:
+            return
+        if self.command == 'GET' and (' 200 ' in msg) and (' / ' in msg or 'index.html' in msg):
+            return
+        sys.stderr.write(
+            f'[{datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}] '
+            f'{self.client_address[0]} {msg}\n'
+        )
+        sys.stderr.flush()
+
+
+class ThreadedServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def main():
+    with ThreadedServer((BIND, PORT), Handler) as srv:
+        print(f'pdf_backlog_server listening on {BIND}:{PORT}', flush=True)
+        srv.serve_forever()
+
+
+if __name__ == '__main__':
+    main()

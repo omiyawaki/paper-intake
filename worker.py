@@ -33,10 +33,11 @@ from supersession import (
 )
 import inventory as _inventory
 import retry_queue
+import digest_state
+import pdf_backlog
 
 TOOL_DIR = os.path.dirname(os.path.abspath(__file__))
 LOG_PATH = os.path.join(TOOL_DIR, 'worker.log')
-FAILURES_PATH = os.path.join(TOOL_DIR, 'failures.log')
 
 # ---------- logging ----------
 
@@ -588,6 +589,8 @@ def run_add(identifier: str, dry_run: bool):
     finally:
         if fetcher:
             fetcher.close()
+    if not dry_run:
+        _emit_digest_events([outcome])
     _maybe_regen_inventory([outcome])
     if not dry_run and any(o.status == 'added' for o in outcome.paper_outcomes):
         try:
@@ -618,6 +621,8 @@ def run_eml(eml_path: str, dry_run: bool):
     finally:
         if fetcher:
             fetcher.close()
+    if not dry_run:
+        _emit_digest_events([outcome])
     _maybe_regen_inventory([outcome])
     _report([outcome])
 
@@ -717,7 +722,7 @@ def run_scan(dry_run: bool):
         f'in non-INBOX folders)')
     added_dois: set[str] = set()
     outcomes = []
-    clean_messages = []  # full ImapMessage objects, source_folder preserved
+    handled_messages = []  # every scanned message, moved to Trash regardless of outcome
     fetcher = None if dry_run else PdfFetcher()
     try:
         # Retry previously-queued DOIs before the fresh IMAP scan. Running
@@ -734,20 +739,21 @@ def run_scan(dry_run: bool):
                 outcome = process_eml(tmp_path, added_dois, dry_run, fetcher,
                                        message_id=m.message_id)
                 outcomes.append(outcome)
-                if outcome.all_clean and not dry_run:
-                    clean_messages.append(m)
-                elif not outcome.all_clean:
-                    _write_failure(outcome)
+                if not dry_run:
+                    handled_messages.append(m)
             finally:
                 os.unlink(tmp_path)
     finally:
         if fetcher:
             fetcher.close()
 
-    if clean_messages:
+    if not dry_run:
+        _emit_digest_events(outcomes)
+
+    if handled_messages:
         try:
-            n = move_messages_to_trash(clean_messages)
-            log(f'IMAP TRASH: moved {n}/{len(clean_messages)} handled '
+            n = move_messages_to_trash(handled_messages)
+            log(f'IMAP TRASH: moved {n}/{len(handled_messages)} scanned '
                 f'messages to Deleted Messages')
         except Exception as e:
             log(f'WARN: IMAP trash move failed: {e}')
@@ -758,24 +764,44 @@ def run_scan(dry_run: bool):
 
 # ---------- reporting ----------
 
-def _write_failure(outcome: EmailOutcome):
-    lines = [
-        f'\n{"=" * 80}',
-        f'[{datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")}] EMAIL RETAINED',
-        f'  message_id: {outcome.message_id}',
-        f'  subject:    {outcome.subject}',
-    ]
-    for o in outcome.paper_outcomes:
-        if not o.status.startswith('failed'):
-            continue
-        lines += [
-            f'  -- paper: {o.paper.title[:80]}',
-            f'     status: {o.status}',
-            f'     doi:    {o.doi}',
-            f'     detail: {o.detail}',
-        ]
-    with open(FAILURES_PATH, 'a') as f:
-        f.write('\n'.join(lines) + '\n')
+def _emit_digest_events(outcomes: list['EmailOutcome']):
+    """Record one digest event per paper outcome, and track freshly-
+    added papers that still lack a PDF attachment in the backlog.
+
+    The digest replaces the old `failures.log` + retain-in-INBOX signal:
+    every scanned email leaves the inbox, and the user learns what intake
+    did via a daily digest email. See digest.py.
+    """
+    for oc in outcomes:
+        for p in oc.paper_outcomes:
+            try:
+                digest_state.append(
+                    kind='scholar',
+                    status=p.status,
+                    title=p.paper.title or '',
+                    doi=p.doi or '',
+                    method=p.method or '',
+                    detail=p.detail or '',
+                    message_id=oc.message_id,
+                    alert_author=oc.subject or '',
+                    publisher_url=p.paper.publisher_url or '',
+                )
+            except Exception as e:
+                log(f'WARN: digest_state.append failed: {e}')
+
+            # Track papers that were added (or recognized as duplicates)
+            # but still have no attached PDF — either we tried and failed,
+            # or we had no candidate URL to try. Reconciliation in digest.py
+            # drops entries whose PDFs get attached manually later.
+            if p.status == 'added' and p.doi and not p.pdf_filename:
+                try:
+                    pdf_backlog.add(
+                        p.doi,
+                        title=p.paper.title or '',
+                        tried=p.pdf_tried or [],
+                    )
+                except Exception as e:
+                    log(f'WARN: pdf_backlog.add failed: {e}')
 
 
 

@@ -31,3 +31,9 @@ __pycache__/
 # Append-only state for author follow-list proposals
 author_proposals.json
 decisions.jsonl
+
+# Daily digest pipeline
+digest_archive/
+
+# PDF backlog tracking
+pdf_backlog.json

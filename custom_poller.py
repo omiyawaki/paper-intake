@@ -36,6 +36,8 @@ from cadence import (
 )
 from relevance_filter import PaperMeta, Verdict, classify_paper
 from resolver import normalize_identifier, crossref_metadata
+import digest_state
+import pdf_backlog
 from nnw_reader import (
     route_save, route_maybe, route_skip, NNW_DB, _journal_from_feed,
 )
@@ -231,6 +233,26 @@ def _entry_pub_ts(entry) -> Optional[float]:
 
 # ---------- routing (reuses nnw_reader's helpers) ----------
 
+def _digest_rss(meta: PaperMeta, doi: str, status: str, art_url: str,
+                verdict: Optional[Verdict] = None, detail: str = '') -> None:
+    """Append one RSS-side digest event. Never raises — digest is best-effort."""
+    try:
+        d = detail
+        if not d and verdict is not None:
+            d = f'{verdict.decision} ({verdict.confidence}): {verdict.reason or ""}'
+        digest_state.append(
+            kind='rss',
+            status=status,
+            title=getattr(meta, 'title', '') or '',
+            doi=doi or '',
+            method='rss',
+            detail=d[:240],
+            publisher_url=art_url or '',
+        )
+    except Exception as e:
+        _log(f'WARN: digest_state.append failed: {e}')
+
+
 def _route(meta: PaperMeta, doi: str, verdict: Verdict, art_url: str,
            dry_run: bool) -> str:
     if dry_run:
@@ -239,6 +261,21 @@ def _route(meta: PaperMeta, doi: str, verdict: Verdict, art_url: str,
         return verdict.decision
     if verdict.decision == 'save':
         ok = route_save(meta, doi, verdict)
+        _digest_rss(meta, doi, 'added' if ok else 'save_failed', art_url, verdict)
+        if ok:
+            # route_save shells out to `worker.py --add`, which runs its
+            # own PDF-fetch. Rather than parse subprocess output, just
+            # ask glean after the fact: if no attachment for this DOI,
+            # queue into the backlog. Look up the citekey too so the
+            # per-entry drop-zone on the backlog page can force-attach
+            # via sidecar (without it the entry has no data-citekey).
+            try:
+                have_pdf = doi.lower() in pdf_backlog._attachment_dois()
+                if not have_pdf:
+                    ck = pdf_backlog.citekey_for_doi(doi)
+                    pdf_backlog.add(doi, title=meta.title or '', citekey=ck)
+            except Exception as e:
+                _log(f'WARN: pdf_backlog.add (rss) failed: {e}')
         return 'save' if ok else 'save_failed'
     if verdict.decision == 'maybe':
         # route_maybe wants a NNWArticle-shaped object — we synthesize a
@@ -248,8 +285,10 @@ def _route(meta: PaperMeta, doi: str, verdict: Verdict, art_url: str,
         stub.url = art_url
         stub.external_url = art_url
         route_maybe(stub, meta, verdict)
+        _digest_rss(meta, doi, 'maybe', art_url, verdict)
         return 'maybe'
     route_skip(meta, verdict)
+    _digest_rss(meta, doi, 'skip', art_url, verdict)
     return 'skip'
 
 
@@ -310,13 +349,23 @@ def poll_one_feed(feed: dict, state: dict, dry_run: bool,
         meta, doi = entry_to_paper_meta(entry, feed)
         if not doi:
             counts['no_doi'] += 1
-            _log(f'NO_DOI {url} entry: {(entry.get("title") or "")[:80]}')
+            title = entry.get('title') or ''
+            entry_url = entry.get('link') or url
+            _log(f'NO_DOI {url} entry: {title[:80]}')
+            try:
+                digest_state.append(kind='rss', status='no_doi',
+                                    title=title, method='rss',
+                                    publisher_url=entry_url)
+            except Exception as e:
+                _log(f'WARN: digest_state.append failed: {e}')
             continue
         try:
             verdict = classify_paper(meta, backend=backend)
         except Exception as e:
             counts['error'] += 1
             _log(f'FILTER_FAIL {doi}: {e}')
+            _digest_rss(meta, doi, 'filter_failed',
+                        entry.get('link') or url, detail=str(e))
             continue
         outcome = _route(meta, doi, verdict, entry.get('link') or url, dry_run)
         if outcome.startswith('save'):
