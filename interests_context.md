@@ -94,9 +94,9 @@ Their style of thinking shapes my own taste. If a paper has any of these as auth
 
 The latter group all share the **hierarchy-of-models** approach to research that I was shaped by.
 
-### Other researchers whose work I find inspiring
+### Other researchers I follow
 
-Alphabetical, drawn from a combination of self-listing and a community-mapping interview. The list isn't exhaustive — it's seed names whose presence as authors strongly biases a paper toward `save`. New names get added when I encounter inspiring work.
+Originally seeded alphabetically from a self-listing and a community-mapping interview, then extended over time. A name appearing here strongly biases the filter toward `save` for that author’s papers in core topics. New entries are usually appended at the bottom via the Author proposals flow on the backlog page (3+ accepted-as-first-author papers triggers a proposal); occasionally added by hand.
 
 - Dorian Abbot
 - Fiaz Ahmed
