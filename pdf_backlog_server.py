@@ -27,11 +27,14 @@ import html as _html
 import http.server
 import json
 import os
+import queue as _queue
 import re
 import socketserver
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -612,6 +615,89 @@ def _glean_attach(citekey: str, pdf_path: Path) -> tuple[bool, str]:
     return False, (r.stderr.strip() or f'glean rc={r.returncode}')
 
 
+# ---------- SSE pub/sub ----------
+#
+# Push model so the mb-side native UI can drop manual polling. The
+# watcher thread checks a small set of state-file mtimes every
+# WATCH_INTERVAL_S; on any change it fans an event out to every
+# connected SSE subscriber. Each subscriber owns a bounded Queue —
+# bounded because a slow client must never block the watcher; if the
+# client falls behind we drop oldest events for it.
+
+WATCH_INTERVAL_S = 0.5
+SSE_KEEPALIVE_S = 25  # under any reasonable proxy idle-timeout
+
+_subscribers: list[_queue.Queue] = []
+_subscribers_lock = threading.Lock()
+
+
+def _sse_subscribe() -> _queue.Queue:
+    q: _queue.Queue = _queue.Queue(maxsize=8)
+    with _subscribers_lock:
+        _subscribers.append(q)
+    return q
+
+
+def _sse_unsubscribe(q: _queue.Queue) -> None:
+    with _subscribers_lock:
+        try:
+            _subscribers.remove(q)
+        except ValueError:
+            pass
+
+
+def _sse_broadcast(event: str) -> None:
+    with _subscribers_lock:
+        targets = list(_subscribers)
+    for q in targets:
+        try:
+            q.put_nowait(event)
+        except _queue.Full:
+            # Slow consumer — drop one and try again. Doesn't matter
+            # which event the client sees first; any event triggers a
+            # refetch on the client side.
+            try:
+                q.get_nowait()
+                q.put_nowait(event)
+            except (_queue.Empty, _queue.Full):
+                pass
+
+
+def _start_state_watcher() -> None:
+    """Spawn a daemon thread that polls mtimes of the files that drive
+    the UI and broadcasts an event whenever any of them ticks."""
+    paths = [
+        pdf_backlog.BACKLOG_PATH,
+        Path(__file__).parent / 'review_queue.md',
+    ]
+    last: dict[Path, float] = {}
+
+    def loop() -> None:
+        # Seed mtimes so the first real change registers (and we don't
+        # broadcast immediately on startup).
+        for p in paths:
+            try:
+                last[p] = p.stat().st_mtime
+            except FileNotFoundError:
+                last[p] = 0.0
+        while True:
+            try:
+                for p in paths:
+                    try:
+                        mtime = p.stat().st_mtime
+                    except FileNotFoundError:
+                        mtime = 0.0
+                    if last.get(p, 0.0) != mtime:
+                        last[p] = mtime
+                        _sse_broadcast('state-changed')
+                        break  # one event per tick is enough
+            except Exception:
+                pass
+            time.sleep(WATCH_INTERVAL_S)
+
+    threading.Thread(target=loop, daemon=True, name='state-watcher').start()
+
+
 # ---------- HTTP ----------
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -624,6 +710,41 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
+    def _sse_stream(self) -> None:
+        """Long-lived text/event-stream response. Sends one `state-changed`
+        event whenever the watcher thread sees a state-file mtime tick;
+        sends a `:keepalive` comment line every ~25s so the client (and
+        any intermediaries) can detect dead connections promptly. Holds
+        this handler's thread for the lifetime of the connection — fine
+        because ThreadingMixIn handles one connection per thread."""
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.send_header('Cache-Control', 'no-cache')
+        self.send_header('Connection', 'keep-alive')
+        self.send_header('X-Accel-Buffering', 'no')
+        self.end_headers()
+
+        q = _sse_subscribe()
+        try:
+            # Initial hello so the client knows the connection is live
+            # without waiting for the first state change.
+            self.wfile.write(b'event: ready\ndata: \n\n')
+            self.wfile.flush()
+            while True:
+                try:
+                    event = q.get(timeout=SSE_KEEPALIVE_S)
+                    self.wfile.write(
+                        f'event: {event}\ndata: \n\n'.encode('utf-8')
+                    )
+                except _queue.Empty:
+                    self.wfile.write(b': keepalive\n\n')
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            # Client closed the connection; that's the normal exit path.
+            pass
+        finally:
+            _sse_unsubscribe(q)
+
     def do_GET(self):
         if self.path in ('/', '/index.html', '/pdf-backlog', '/pdf-backlog/'):
             body = render_page().encode('utf-8')
@@ -635,6 +756,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(body)
         elif self.path == '/health':
             self._json(200, {'ok': True, 'count': pdf_backlog.count()})
+        elif self.path == '/events':
+            self._sse_stream()
         elif self.path == '/api/backlog':
             # Read-only JSON feed consumed by the mb-side local UI server.
             # Tailnet-only; no auth. Kept cheap (a few KB) so the mb page
@@ -971,6 +1094,7 @@ class ThreadedServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
 
 
 def main():
+    _start_state_watcher()
     with ThreadedServer((BIND, PORT), Handler) as srv:
         print(f'pdf_backlog_server listening on {BIND}:{PORT}', flush=True)
         srv.serve_forever()
