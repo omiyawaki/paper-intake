@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.miyawaki.paper-intake-frontend</string>
+
+    <!-- Human-facing UI for paper_intake. Binds 127.0.0.1:8765. Hosts
+         the backlog page, accepts drag-and-drop PDF uploads (which
+         land in the iCloud-synced ~/Documents/glean/intake/ for mm's
+         inbox watcher to attach), surfaces "maybe" papers for review,
+         and lets the user accept/reject proposed author additions.
+         Installed on mb only (the laptop where the user downloads
+         PDFs); mm has its own backlog server at the same port. -->
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/python3</string>
+        <string>/Users/miyawaki/tools/paper_intake/frontend.py</string>
+    </array>
+
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/Users/miyawaki/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>HOME</key>
+        <string>/Users/miyawaki</string>
+    </dict>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/miyawaki/tools/paper_intake</string>
+
+    <key>StandardOutPath</key>
+    <string>/Users/miyawaki/Library/Logs/paper-intake-frontend.stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/miyawaki/Library/Logs/paper-intake-frontend.stderr.log</string>
+
+    <key>LowPriorityIO</key>
+    <true/>
+</dict>
+</plist>

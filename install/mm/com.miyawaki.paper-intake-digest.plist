@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.miyawaki.paper-intake-digest</string>
+
+    <!-- Mails a plain-text summary of everything the intake worker did
+         since the last digest run, then archives the pending JSONL.
+         Paired with worker.py's _emit_digest_events: every scanned
+         email now leaves the INBOX regardless of outcome, and the
+         user learns what happened here. -->
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/python3</string>
+        <string>/Users/miyawaki/tools/paper_intake/digest.py</string>
+    </array>
+
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key><integer>8</integer>
+        <key>Minute</key><integer>0</integer>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <false/>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/Users/miyawaki/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>HOME</key>
+        <string>/Users/miyawaki</string>
+    </dict>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/miyawaki/tools/paper_intake</string>
+
+    <key>StandardOutPath</key>
+    <string>/Users/miyawaki/Library/Logs/paper-intake-digest.stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/miyawaki/Library/Logs/paper-intake-digest.stderr.log</string>
+</dict>
+</plist>

@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.miyawaki.paper-intake-backlog-server</string>
+
+    <!-- Always-on HTTP server that renders the paper_intake PDF backlog.
+         Binds 0.0.0.0:8765 so the digest email's link works from any host
+         reachable to mm over LAN or Tailscale. Read-only; no auth. -->
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/python3</string>
+        <string>/Users/miyawaki/tools/paper_intake/pdf_backlog_server.py</string>
+    </array>
+
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+
+    <!-- Backoff so we don't hot-loop if port 8765 is wedged. -->
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/Users/miyawaki/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>HOME</key>
+        <string>/Users/miyawaki</string>
+    </dict>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/miyawaki/tools/paper_intake</string>
+
+    <key>StandardOutPath</key>
+    <string>/Users/miyawaki/Library/Logs/paper-intake-backlog-server.stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/miyawaki/Library/Logs/paper-intake-backlog-server.stderr.log</string>
+
+    <key>LowPriorityIO</key>
+    <true/>
+</dict>
+</plist>

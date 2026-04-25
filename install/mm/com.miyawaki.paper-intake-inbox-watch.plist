@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.miyawaki.paper-intake-inbox-watch</string>
+
+    <!-- Triggers on change to ~/Documents/glean/intake/ and also runs
+         every 60 s as a fallback poll (catches files that arrived while
+         this agent was offline or whose WatchPaths event got coalesced
+         away by launchd). -->
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/python3</string>
+        <string>/Users/miyawaki/tools/paper_intake/inbox_watcher.py</string>
+    </array>
+
+    <key>WatchPaths</key>
+    <array>
+        <string>/Users/miyawaki/Documents/glean/intake</string>
+    </array>
+
+    <key>StartInterval</key>
+    <integer>60</integer>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <!-- Hard floor between invocations so a burst of iCloud events can't
+         rapid-fire multiple concurrent scans. -->
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/Users/miyawaki/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>HOME</key>
+        <string>/Users/miyawaki</string>
+    </dict>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/miyawaki/tools/paper_intake</string>
+
+    <key>StandardOutPath</key>
+    <string>/Users/miyawaki/Library/Logs/paper-intake-inbox-watch.stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/miyawaki/Library/Logs/paper-intake-inbox-watch.stderr.log</string>
+
+    <key>LowPriorityIO</key>
+    <true/>
+</dict>
+</plist>
