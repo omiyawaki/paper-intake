@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
-"""Local backlog UI for paper_intake on mb.
+"""Human-facing frontend for paper_intake.
 
-This is the companion to mm's pdf_backlog_server.py. mb is the client
-machine where the user downloads PDFs; this server hosts the same
-drag-and-drop UI locally and drops uploads into the iCloud-synced
-~/Documents/glean/intake/ folder, where mm's inbox_watcher picks them
-up and attaches to glean records.
+The peer to worker.py: worker.py runs the headless intake pipeline
+(Scholar/RSS scan, glean writes, pdf_backlog management); frontend.py
+is the HTTP UI for everything that needs human judgment — the backlog,
+PDF uploads, "maybe" paper review, proposed author additions.
 
-Why this exists:
+Currently installed on mb only (the laptop where the user downloads
+PDFs). mm runs pdf_backlog_server.py at the same port for its own
+backlog rendering; the two will likely converge over time as more
+human-in-the-loop features land here.
+
+Why a separate UI on mb instead of just hitting mm's server:
   Uploading a 40 MB PDF over Tailscale from mb to mm can take minutes
   (mb and mm are often on different networks; Tailscale's direct path
   still traverses the public internet with ~250 ms RTT). By routing
-  the file through iCloud Drive, both legs of the transfer hit fast
-  cloud endpoints — seconds instead of minutes.
+  the file through iCloud Drive (write locally → sync → mm's
+  inbox_watcher attaches), both legs hit fast cloud endpoints —
+  seconds instead of minutes.
 
 Responsibilities:
   - GET  /             rendered backlog page; state fetched from mm
@@ -43,7 +48,7 @@ BIND = '127.0.0.1'
 MAX_UPLOAD_BYTES = 200 * 1024 * 1024   # 200 MB — more headroom than mm's
                                        # since the write is local-only
 INTAKE_DIR = Path.home() / 'Documents' / 'glean' / 'intake'
-LOG_PATH = Path.home() / 'Library' / 'Logs' / 'paper-intake-mb-server.log'
+LOG_PATH = Path.home() / 'Library' / 'Logs' / 'paper-intake-frontend.log'
 
 MM_BASE = 'http://mm.tail5169ee.ts.net:8765'
 MM_API_URL = f'{MM_BASE}/api/backlog'
@@ -1362,7 +1367,7 @@ class ThreadedServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
 def main():
     INTAKE_DIR.mkdir(parents=True, exist_ok=True)
     with ThreadedServer((BIND, PORT), Handler) as srv:
-        print(f'paper_intake_mb listening on {BIND}:{PORT}', flush=True)
+        print(f'paper_intake frontend listening on {BIND}:{PORT}', flush=True)
         srv.serve_forever()
 
 
