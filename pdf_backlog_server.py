@@ -664,35 +664,50 @@ def _sse_broadcast(event: str) -> None:
 
 
 def _start_state_watcher() -> None:
-    """Spawn a daemon thread that polls mtimes of the files that drive
-    the UI and broadcasts an event whenever any of them ticks."""
-    paths = [
-        pdf_backlog.BACKLOG_PATH,
-        Path(__file__).parent / 'review_queue.md',
-        Path(__file__).parent / 'decisions.jsonl',
-        Path(__file__).parent / 'author_proposals.json',
-    ]
+    """Spawn a daemon thread that polls mtimes of the files driving the
+    UI and broadcasts a typed event whenever any of them ticks.
+
+    Paths are partitioned into 'intake-changed' (state files mutated by
+    paper_intake itself) and 'library-changed' (glean's SQLite index,
+    which ticks whenever YAML records are added, modified, or removed).
+    The Mac client refreshes only the relevant store on each event,
+    avoiding a 1.5MB library refetch on every backlog tick."""
+    buckets: dict[str, list[Path]] = {
+        'intake-changed': [
+            pdf_backlog.BACKLOG_PATH,
+            Path(__file__).parent / 'review_queue.md',
+            Path(__file__).parent / 'decisions.jsonl',
+            Path(__file__).parent / 'author_proposals.json',
+        ],
+        'library-changed': [
+            Path.home() / 'Library' / 'Caches' / 'glean' / 'index.sqlite',
+        ],
+    }
     last: dict[Path, float] = {}
 
     def loop() -> None:
         # Seed mtimes so the first real change registers (and we don't
         # broadcast immediately on startup).
-        for p in paths:
-            try:
-                last[p] = p.stat().st_mtime
-            except FileNotFoundError:
-                last[p] = 0.0
+        for paths in buckets.values():
+            for p in paths:
+                try:
+                    last[p] = p.stat().st_mtime
+                except FileNotFoundError:
+                    last[p] = 0.0
         while True:
             try:
-                for p in paths:
-                    try:
-                        mtime = p.stat().st_mtime
-                    except FileNotFoundError:
-                        mtime = 0.0
-                    if last.get(p, 0.0) != mtime:
-                        last[p] = mtime
-                        _sse_broadcast('state-changed')
-                        break  # one event per tick is enough
+                for event, paths in buckets.items():
+                    fired = False
+                    for p in paths:
+                        try:
+                            mtime = p.stat().st_mtime
+                        except FileNotFoundError:
+                            mtime = 0.0
+                        if last.get(p, 0.0) != mtime:
+                            last[p] = mtime
+                            fired = True
+                    if fired:
+                        _sse_broadcast(event)
             except Exception:
                 pass
             time.sleep(WATCH_INTERVAL_S)
