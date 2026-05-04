@@ -113,6 +113,15 @@ def glean_get_minimal_bulk(citekeys: list[str]) -> list[dict]:
     ]
 
 
+def glean_all_dois() -> list[str]:
+    """Return every non-empty DOI in the glean index."""
+    with _ro_conn() as c:
+        rows = c.execute(
+            "SELECT doi FROM records WHERE doi IS NOT NULL AND doi != ''"
+        ).fetchall()
+    return [row[0] for row in rows if row[0]]
+
+
 def glean_find_by_title_and_doi(title: str, doi: str) -> Optional[str]:
     """Find a record matching the given DOI. Returns citekey or None.
 
@@ -179,6 +188,165 @@ def glean_quick_add(doi: str, title: str = "") -> tuple[Optional[str], bool]:
         return (out or None), True
     if rc == 4:
         return (out or None), False
+    return None, False
+
+
+def _split_review_authors(authors_line: str) -> list[dict[str, Optional[str]]]:
+    """Best-effort parser for review-queue author strings.
+
+    CrossRef metadata arrives as one "Family, Given" author per line, while
+    RSS/review-queue metadata is usually "Given Family, Given Family". Keep
+    this deliberately conservative; the fallback only runs when CrossRef has
+    no metadata at all.
+    """
+    raw = (authors_line or "").strip()
+    if not raw:
+        return []
+
+    def from_full_name(name: str) -> Optional[dict[str, Optional[str]]]:
+        bits = [b for b in re.split(r"\s+", name.strip()) if b]
+        if not bits:
+            return None
+        if len(bits) == 1:
+            return {"family": bits[0], "given": None}
+        return {"family": bits[-1], "given": " ".join(bits[:-1])}
+
+    lines = [ln.strip().strip(",") for ln in raw.splitlines()
+             if ln.strip().strip(",")]
+    if len(lines) > 1:
+        authors: list[dict[str, Optional[str]]] = []
+        for line in lines:
+            if "," in line:
+                fam, giv = line.split(",", 1)
+                authors.append({
+                    "family": fam.strip(),
+                    "given": giv.strip() or None,
+                })
+            else:
+                parsed = from_full_name(line)
+                if parsed:
+                    authors.append(parsed)
+        return [a for a in authors if a["family"]]
+
+    parts = [p.strip() for p in re.split(r"\s*,\s*", raw) if p.strip()]
+    if not parts:
+        return []
+
+    first_looks_full = bool(re.search(r"\s", parts[0]))
+    if first_looks_full:
+        return [a for a in (from_full_name(p) for p in parts)
+                if a and a["family"]]
+
+    if len(parts) % 2 == 0:
+        paired = []
+        for i in range(0, len(parts), 2):
+            paired.append({"family": parts[i], "given": parts[i + 1] or None})
+        return [a for a in paired if a["family"]]
+
+    return [a for a in (from_full_name(p) for p in parts)
+            if a and a["family"]]
+
+
+def glean_manual_add(
+    doi: str,
+    *,
+    title: str,
+    authors_line: str,
+    year: int,
+    journal: str = "",
+    url: str = "",
+) -> tuple[Optional[str], bool]:
+    """Create a glean record from supervised review metadata.
+
+    Used only when a human accepts a review-queue paper whose DOI resolves at
+    the publisher but is not in CrossRef yet. Returns (citekey, was_added),
+    matching glean_quick_add.
+    """
+    existing = glean_find_by_title_and_doi(title, doi)
+    if existing:
+        return existing, False
+
+    authors = _split_review_authors(authors_line)
+    payload = {
+        "library": str(GLEAN_LIBRARY),
+        "index": str(GLEAN_INDEX),
+        "doi": doi,
+        "title": title,
+        "authors": authors,
+        "year": year,
+        "journal": journal,
+        "url": url,
+    }
+    code = r'''
+import json
+import sys
+from datetime import date
+from pathlib import Path
+
+from glean.citekey import disambiguate, generate, is_valid
+from glean.index import Index
+from glean.schema import Author, Record, validate
+from glean.store import Library
+
+payload = json.loads(sys.stdin.read())
+authors = [
+    Author(family=a["family"], given=a.get("given"))
+    for a in payload.get("authors", [])
+    if a.get("family")
+]
+if not payload.get("title") or not authors or not payload.get("year"):
+    print("missing title, authors, or year", file=sys.stderr)
+    sys.exit(6)
+
+lib = Library(Path(payload["library"]))
+idx = Index(lib, Path(payload["index"]))
+conn = idx.connect()
+existing = conn.execute(
+    "SELECT citekey FROM records WHERE lower(doi) = lower(?)",
+    (payload["doi"],),
+).fetchone()
+if existing:
+    print(existing[0])
+    sys.exit(4)
+
+existing_citekeys = {row[0] for row in conn.execute("SELECT citekey FROM records")}
+base = generate(authors[0].family, int(payload["year"]), payload["title"])
+if not is_valid(base):
+    base = f"Record{abs(hash(payload['doi'])) % 1_000_000}"
+citekey = disambiguate(base, existing_citekeys)
+
+record = Record(
+    citekey=citekey,
+    type="preprint" if payload["doi"].startswith("10.48550/arXiv.") else "journal-article",
+    title=payload["title"],
+    authors=authors,
+    year=int(payload["year"]),
+    doi=payload["doi"],
+    journal=payload.get("journal") or None,
+    url=payload.get("url") or None,
+    source="review_queue",
+    source_fetched_at=date.today(),
+)
+validate(record)
+lib.save(record)
+idx._upsert(record)
+print(citekey)
+'''
+    try:
+        r = subprocess.run(
+            [GLEAN_PYTHON, "-c", code],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            timeout=_TIMEOUT,
+            env=os.environ.copy(),
+        )
+    except Exception:
+        return None, False
+    if r.returncode == 0:
+        return (r.stdout.strip() or None), True
+    if r.returncode == 4:
+        return (r.stdout.strip() or None), False
     return None, False
 
 

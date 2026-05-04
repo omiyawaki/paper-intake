@@ -69,6 +69,12 @@ def test_get_minimal_bulk(tmp_library):
     assert "Arakawa" in by_id["Arakawa1974Schubert"]["authors"]
 
 
+def test_all_dois(tmp_library):
+    dois = set(gb.glean_all_dois())
+    assert "10.1175/JCLI-D-23-0456.1" in dois
+    assert "10.48550/arXiv.2301.04567" in dois
+
+
 def test_find_by_title_and_doi(tmp_library):
     assert gb.glean_find_by_title_and_doi(
         "Attention and convection", "10.1175/JCLI-D-23-0456.1"
@@ -144,3 +150,54 @@ def test_quick_add_duplicate_returns_existing(tmp_library, monkeypatch):
     citekey, was_added = gb.glean_quick_add("10.1175/JCLI-D-23-0456.1")
     assert citekey == "Miyawaki2024Attention"
     assert was_added is False
+
+
+def test_split_review_authors_full_names():
+    authors = gb._split_review_authors(
+        "Hunter Y. Brown, Daniel T. McCoy, Susannah M. Burrows"
+    )
+    assert authors == [
+        {"family": "Brown", "given": "Hunter Y."},
+        {"family": "McCoy", "given": "Daniel T."},
+        {"family": "Burrows", "given": "Susannah M."},
+    ]
+
+
+def test_split_review_authors_family_given_pairs():
+    authors = gb._split_review_authors("Huo, Fei, Li, Yanping, Li, Zhenhua")
+    assert authors == [
+        {"family": "Huo", "given": "Fei"},
+        {"family": "Li", "given": "Yanping"},
+        {"family": "Li", "given": "Zhenhua"},
+    ]
+
+
+def test_manual_add_creates_record_from_review_metadata(tmp_library):
+    citekey, was_added = gb.glean_manual_add(
+        "10.1029/2025GL121443",
+        title=("Sensitivity of Anthropogenic Cloud Droplet Number Change to "
+               "Preindustrial Emission Inventories and Physics Parameterizations"),
+        authors_line="Hunter Y. Brown, Daniel T. McCoy, Susannah M. Burrows",
+        year=2026,
+        journal="Geophysical Research Letters",
+        url="https://agupubs.onlinelibrary.wiley.com/doi/10.1029/2025GL121443",
+    )
+    assert citekey == "Brown2026Sensitivity"
+    assert was_added is True
+
+    meta = gb.glean_get_full_metadata(citekey)
+    assert meta["doi"] == "10.1029/2025GL121443"
+    assert meta["journal"] == "Geophysical Research Letters"
+    assert meta["authors"][0] == {"family": "Brown", "given": "Hunter Y."}
+    assert "source: review_queue" in (
+        tmp_library / "records" / f"{citekey}.yaml"
+    ).read_text()
+
+    citekey2, was_added2 = gb.glean_manual_add(
+        "10.1029/2025GL121443",
+        title=meta["title"],
+        authors_line="Hunter Y. Brown",
+        year=2026,
+    )
+    assert citekey2 == citekey
+    assert was_added2 is False

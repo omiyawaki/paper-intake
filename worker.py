@@ -27,7 +27,7 @@ from resolver import (
     Paper, parse_alert, classify, resolve_doi, log_unknown_publisher,
     is_preprint_doi, crossref_metadata, normalize_identifier, verify_doi,
 )
-from pdf_fetch import PdfFetcher, fetch_pdf, BOOKENDS_ATTACHMENTS_DIR
+from pdf_fetch import PdfFetcher, fetch_pdf
 from supersession import (
     evaluate_pair, last_names, SupersessionVerdict,
 )
@@ -60,7 +60,7 @@ from glean_backend import (
     glean_get_full_metadata, glean_get_minimal_bulk,
     glean_find_by_title_and_doi, glean_find_by_title_only,
     glean_search_by_authors,
-    glean_quick_add, glean_set_doi, glean_set_attachment,
+    glean_quick_add, glean_manual_add, glean_set_doi, glean_set_attachment,
     glean_clear_fields, glean_overwrite_metadata, glean_delete,
 )
 
@@ -296,7 +296,8 @@ def _process_paper(paper: Paper, already_added_dois: set[str],
 def _process_verified_paper(paper: Paper, doi: str, method: str,
                              already_added_dois: set[str],
                              dry_run: bool,
-                             fetcher: Optional[PdfFetcher]) -> PaperOutcome:
+                             fetcher: Optional[PdfFetcher],
+                             manual_meta: Optional[dict] = None) -> PaperOutcome:
     """Post-verify pipeline: dedup -> add -> cleanup -> PDF -> supersession.
 
     Callers are `_process_paper` (after CrossRef round-trip passes) and
@@ -329,15 +330,26 @@ def _process_verified_paper(paper: Paper, doi: str, method: str,
                             detail='dry-run')
 
     try:
-        pub_id, was_added = glean_quick_add(doi, paper.title)
+        if manual_meta:
+            pub_id, was_added = glean_manual_add(
+                doi,
+                title=paper.title,
+                authors_line=paper.authors_line,
+                year=int(manual_meta['year']),
+                journal=manual_meta.get('journal') or '',
+                url=manual_meta.get('url') or paper.publisher_url,
+            )
+        else:
+            pub_id, was_added = glean_quick_add(doi, paper.title)
     except Exception as e:
-        log(f'BOOKENDS ADD FAILED: {doi}: {e}')
+        log(f'GLEAN ADD FAILED: {doi}: {e}')
         return PaperOutcome(paper, 'failed_error', doi=doi, detail=str(e))
 
     if pub_id is None:
-        log(f'BOOKENDS ADD FAILED: {doi}: quick_add returned no usable id')
+        add_mode = 'manual_add' if manual_meta else 'quick_add'
+        log(f'GLEAN ADD FAILED: {doi}: {add_mode} returned no usable id')
         return PaperOutcome(paper, 'failed_error', doi=doi,
-                            detail='quick_add returned no usable id')
+                            detail=f'{add_mode} returned no usable id')
 
     if not was_added:
         already_added_dois.add(doi_lc)
@@ -410,13 +422,6 @@ def _process_verified_paper(paper: Paper, doi: str, method: str,
     return PaperOutcome(paper, 'added', doi=doi, method=method,
                         pdf_filename=pdf_filename, pdf_tried=pdf_tried,
                         supersession=supersession_msg)
-
-
-def _pdf_path_for(filename: Optional[str]) -> Optional[str]:
-    if not filename:
-        return None
-    p = os.path.join(BOOKENDS_ATTACHMENTS_DIR, filename)
-    return p if os.path.exists(p) else None
 
 
 def _check_supersession(new_pid: str, new_doi: str,
@@ -561,10 +566,41 @@ def run_add(identifier: str, dry_run: bool):
     # may have minimal metadata but title is usually present.
     meta = crossref_metadata(doi)
     if not meta:
-        log(f'ADD FAILED: CrossRef has no metadata for {doi}')
-        print(f'CrossRef has no metadata for {doi}. Aborting; verify the '
-              f'identifier is correct.', file=sys.stderr)
-        sys.exit(2)
+        review_meta = _review_queue_manual_metadata(doi)
+        if not review_meta:
+            log(f'ADD FAILED: CrossRef has no metadata for {doi}')
+            print(f'CrossRef has no metadata for {doi}. Aborting; verify the '
+                  f'identifier is correct.', file=sys.stderr)
+            sys.exit(2)
+        log(f'ADD FALLBACK: CrossRef has no metadata for {doi}; '
+            f'using review_queue metadata')
+        paper = Paper(
+            title=review_meta['title'],
+            authors_line=review_meta['authors'],
+            publisher_url=review_meta.get('url') or f'https://doi.org/{doi}',
+            source_eml='<review queue>',
+            alert_author='<review queue>',
+        )
+        added_dois: set[str] = set()
+        fetcher = None if dry_run else PdfFetcher()
+        try:
+            outcome = EmailOutcome(message_id=None, eml_path='<review queue>',
+                                   subject=f'Review add {identifier}')
+            po = _process_verified_paper(
+                paper, doi, 'review-queue', added_dois, dry_run, fetcher,
+                manual_meta=review_meta)
+            outcome.paper_outcomes.append(po)
+        finally:
+            if fetcher:
+                fetcher.close()
+        if not dry_run:
+            _emit_digest_events([outcome])
+        _maybe_regen_inventory([outcome])
+        if not outcome.all_clean:
+            _report([outcome])
+            sys.exit(2)
+        _report([outcome])
+        return
 
     # Build a synthetic Paper. publisher_url is the doi.org redirect — this
     # routes the PDF candidate chain through doi-prefix-based patterns
@@ -611,6 +647,37 @@ def run_add(identifier: str, dry_run: bool):
         except Exception as e:
             log(f'WARN: decision capture failed: {e}')
     _report([outcome])
+    if not outcome.all_clean:
+        sys.exit(2)
+
+
+def _review_queue_manual_metadata(doi: str) -> Optional[dict]:
+    """Return queued metadata for a DOI when CrossRef has not caught up."""
+    try:
+        import review_queue
+        entries = review_queue.parse()
+    except Exception as e:
+        log(f'WARN: review_queue fallback lookup failed for {doi}: {e}')
+        return None
+    target = doi.lower()
+    for entry in entries:
+        if (entry.get('doi') or '').lower() != target:
+            continue
+        title = (entry.get('title') or '').strip()
+        authors = (entry.get('authors') or '').strip()
+        if not title or not authors:
+            return None
+        queued_at = entry.get('queued_at') or ''
+        m = re.search(r'\b(19|20)\d{2}\b', queued_at)
+        year = int(m.group(0)) if m else datetime.now(timezone.utc).year
+        return {
+            'title': title,
+            'authors': authors,
+            'journal': entry.get('journal') or '',
+            'url': entry.get('url') or '',
+            'year': year,
+        }
+    return None
 
 
 def run_eml(eml_path: str, dry_run: bool):
@@ -795,9 +862,11 @@ def _emit_digest_events(outcomes: list['EmailOutcome']):
             # drops entries whose PDFs get attached manually later.
             if p.status == 'added' and p.doi and not p.pdf_filename:
                 try:
+                    ck = pdf_backlog.citekey_for_doi(p.doi)
                     pdf_backlog.add(
                         p.doi,
                         title=p.paper.title or '',
+                        citekey=ck,
                         tried=p.pdf_tried or [],
                     )
                 except Exception as e:
