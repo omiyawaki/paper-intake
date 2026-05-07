@@ -6,7 +6,7 @@ Automates getting academic papers into glean from multiple sources, with an LLM-
 
 | Trigger | Mechanism |
 |---|---|
-| Google Scholar email alerts | launchd ticks every 5 min, polls iCloud INBOX directly via IMAP (no Mail.app dependency); routes new alerts through the worker |
+| Google Scholar email alerts | launchd ticks every 5 min, polls iCloud INBOX directly via IMAP without a Mail.app dependency; routes new alerts through the worker |
 | Journal RSS feeds | launchd same tick, polls per-feed-cadence with conditional GET; runs items through 3-LLM relevance filter before the worker |
 | Manual / Claude Code | `worker.py --add <DOI \| arXiv ID \| URL>`, or via the `add-paper` skill |
 
@@ -16,7 +16,7 @@ If DOI extraction succeeds but CrossRef verification temporarily 404s, the worke
 
 ## Relevance filter
 
-For RSS items (and any future source where filtering is needed), three LLMs vote in parallel:
+For RSS items and any future source that needs filtering, three LLMs vote in parallel:
 
 - Claude (Sonnet/Haiku) via `claude --print` (Max subscription)
 - Codex via `codex exec` (OpenAI subscription)
@@ -24,8 +24,8 @@ For RSS items (and any future source where filtering is needed), three LLMs vote
 
 Majority wins. Ties / save-vs-skip disagreements demote to `maybe` for human review. The filter reads two profile files:
 
-- `interests.md` — auto-generated topic profile (regenerable from library via `build_interests.py`)
-- `interests_context.md` — hand-curated philosophical preferences (durable; never auto-regenerated)
+- `interests.md`: auto-generated topic profile. Regenerate it from the library with `build_interests.py`.
+- `interests_context.md`: hand-curated philosophical preferences. Do not auto-regenerate this file.
 
 User decisions on `maybe` items are captured in `decisions.jsonl` and replayed as few-shot calibration in subsequent filter calls.
 
