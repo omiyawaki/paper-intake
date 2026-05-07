@@ -154,5 +154,5 @@ def reschedule_failure(message_id: str, doi: str,
 
 
 def mark_success(message_id: str, doi: str):
-    """Paper made it into Bookends; remove from queue."""
+    """Paper made it into glean; remove from queue."""
     remove(message_id, doi)

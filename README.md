@@ -1,6 +1,6 @@
 # paper_intake
 
-Automates getting academic papers into Bookends from multiple sources, with an LLM-based relevance filter that decides what's worth saving.
+Automates getting academic papers into glean from multiple sources, with an LLM-based relevance filter that decides what's worth saving.
 
 ## Sources
 
@@ -10,7 +10,7 @@ Automates getting academic papers into Bookends from multiple sources, with an L
 | Journal RSS feeds | launchd same tick, polls per-feed-cadence with conditional GET; runs items through 3-LLM relevance filter before the worker |
 | Manual / Claude Code | `worker.py --add <DOI \| arXiv ID \| URL>`, or via the `add-paper` skill |
 
-All three converge on the same `_process_paper` pipeline: classify → dedup (against bibmatch index) → quick-add to Bookends → strip noise (abstract, bogus pages) → fetch PDF → supersession check → bibmatch sync → inventory regen.
+All three converge on the same `_process_paper` pipeline: classify → dedup (against glean's index) → quick-add to glean → strip noise (abstract, bogus pages) → fetch PDF → supersession check → inventory regen.
 
 If DOI extraction succeeds but CrossRef verification temporarily 404s, the worker queues the item in `pending_verify.json` and retries later with exponential backoff instead of leaving the source alert in the inbox forever. Exhausted retries move to `pending_verify_gaveup.json` for manual review.
 
@@ -32,7 +32,7 @@ User decisions on `maybe` items are captured in `decisions.jsonl` and replayed a
 ## Layout
 
 ```
-worker.py              core add pipeline (Bookends-side)
+worker.py              core add pipeline
 resolver.py            DOI extraction, normalization, CrossRef metadata
 pdf_fetch.py           headless Chromium PDF acquisition
 supersession.py        preprint→journal merge logic

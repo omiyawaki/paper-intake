@@ -1,4 +1,4 @@
-"""Build a draft `interests.md` from a sample of the user's Bookends library.
+"""Build a draft `interests.md` from a sample of the user's glean library.
 
 Samples ~200 recent + 50 older entries, hands the title/journal/author/year
 list to Claude (via the `claude` CLI, subscription-billed) and asks it to

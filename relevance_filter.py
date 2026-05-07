@@ -1,6 +1,6 @@
 """LLM-based relevance filter for incoming papers.
 
-Decides whether a paper should be saved to Bookends, queued for human review,
+Decides whether a paper should be saved to glean, queued for human review,
 or skipped. Reads two profile files:
     - interests.md         (auto-generated topic profile from library)
     - interests_context.md (hand-curated philosophical preferences)
@@ -64,7 +64,7 @@ class Verdict:
 
 PROMPT_TEMPLATE = """You are a relevance filter for the academic paper library \
 of Osamu Miyawaki, a climate dynamics researcher. Your job is to decide whether \
-an incoming paper should be saved to his Bookends library.
+an incoming paper should be saved to his glean library.
 
 Read his research profile and durable preferences carefully, then decide.
 

@@ -3,10 +3,10 @@
 Modes:
     worker.py --eml <path>            # process a single .eml fixture (no Mail interaction)
     worker.py --scan                  # scan iCloud INBOX for all Scholar alerts, process each
-    worker.py --dry-run               # do not modify Bookends or delete email; log only
+    worker.py --dry-run               # do not modify glean or delete email; log only
 
-Per email: parse -> classify -> resolve DOI -> dedup -> Bookends check -> add
--> strip abstract + bogus pages. Delete the email only if every paper was
+Per email: parse -> classify -> resolve DOI -> dedup -> glean check -> add ->
+strip abstract + bogus pages. Delete the email only if every paper was
 handled cleanly (added / already present / skipped as preprint or abstract).
 """
 from __future__ import annotations
@@ -96,7 +96,7 @@ def is_bogus_pages(pages: str) -> bool:
 
     Stripped:
       - purely numeric and ≤ 3 digits ('0', '1', '99')
-      - arxiv-id-shaped (YYMM.NNNNN, optional vN suffix). Bookends'
+      - arxiv-id-shaped (YYMM.NNNNN, optional vN suffix). The old Bookends
         arxiv-API import path stuffs the arxiv ID into the pages field;
         pages don't apply to preprints.
 
@@ -163,14 +163,14 @@ def process_eml(eml_path: str, already_added_dois: set[str],
 def _heal_existing_entry(pub_id: str, doi: str, paper: Paper,
                          fetcher: Optional[PdfFetcher], dry_run: bool,
                         ) -> tuple[Optional[str], list]:
-    """Apply our cleanup standards to an existing (duplicate) Bookends entry.
+    """Apply our cleanup standards to an existing duplicate glean record.
 
     Specifically:
       - Clear abstract if non-empty
       - Strip bogus pages (single-int) if applicable
       - Backfill PDF if attachment is empty
 
-    Always live-checks the entry against Bookends — never trusts a stale
+    Always live-checks the record against glean — never trusts a stale
     bibmatch index. Returns (pdf_filename_if_attached, pdf_candidates_tried)
     so the caller can surface the backfill in the per-paper outcome.
 
@@ -353,7 +353,7 @@ def _process_verified_paper(paper: Paper, doi: str, method: str,
 
     if not was_added:
         already_added_dois.add(doi_lc)
-        log(f'DUPLICATE in Bookends: {doi} (id={pub_id})')
+        log(f'DUPLICATE in glean: {doi} (id={pub_id})')
         # Self-heal: clear abstract, strip bogus pages, backfill PDF
         pdf_filename, pdf_tried = _heal_existing_entry(
             pub_id, doi, paper, fetcher, dry_run)
@@ -371,10 +371,10 @@ def _process_verified_paper(paper: Paper, doi: str, method: str,
 
     already_added_dois.add(doi_lc)
 
-    # PDF fetch. Use the Bookends-stored title so the filename matches the
+    # PDF fetch. Use the glean-stored title so the filename matches the
     # library's convention (CrossRef-normalized, Unicode-safe). Fetch failures
     # are non-fatal — the reference is already added; the email can still be
-    # deleted. User is instructed to fetch manually via Bookends' menu.
+    # deleted. User is instructed to fetch manually and attach with glean.
     pdf_filename: Optional[str] = None
     pdf_tried: list[str] = []
     staging = tempfile.mkdtemp(prefix="paper_intake_pdf_")
@@ -909,7 +909,7 @@ def _report(outcomes: list[EmailOutcome]):
                 if p.pdf_filename:
                     print(f'    pdf: {p.pdf_filename}')
                 elif p.pdf_tried:
-                    print(f'    pdf: NOT FETCHED — tried {p.pdf_tried}; fetch manually via Bookends')
+                    print(f'    pdf: NOT FETCHED — tried {p.pdf_tried}; fetch manually and `glean attach`')
                 if p.supersession:
                     print(f'    supersession: {p.supersession}')
     print(f'\nTotals: {tally}')
@@ -926,7 +926,7 @@ def main():
     g.add_argument('--add', metavar='IDENTIFIER',
                    help='add one paper by DOI, arXiv ID, or publisher URL')
     ap.add_argument('--dry-run', action='store_true',
-                    help='do not modify Bookends or delete mail; log decisions only')
+                    help='do not modify glean or delete mail; log decisions only')
     args = ap.parse_args()
 
     if args.eml:

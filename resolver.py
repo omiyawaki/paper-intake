@@ -77,7 +77,7 @@ def parse_alert(eml_path: str) -> list[Paper]:
 def _clean(s: str) -> str:
     """Normalize whitespace, NBSP, and HTML entities (e.g. &#39; → ')
     in extracted text. Without entity decoding, downstream title-based
-    Bookends searches miss because Bookends stores the decoded form."""
+    glean searches miss because glean stores the decoded form."""
     import html
     s = html.unescape(s)
     return re.sub(r'\s+', ' ', s.replace('\u00a0', ' ')).strip()
@@ -119,7 +119,7 @@ _IR_HOST_RE = _re.compile(
 def is_ir_host(host: str) -> bool:
     return bool(_IR_HOST_RE.search(host))
 
-# Hosts whose URLs point to preprints. We still ADD these to Bookends, but
+# Hosts whose URLs point to preprints. We still ADD these to glean, but
 # tag them as preprints so the supersession logic can later replace them when
 # the journal version of the same paper appears.
 _PREPRINT_HOSTS = (
@@ -134,7 +134,7 @@ def classify(paper: Paper) -> str:
 
     'add_*' variants are processed by the worker (the distinction matters
     only for downstream supersession logic). 'abstract' and 'nonpub' are
-    skipped cleanly — email is deleted without any Bookends action.
+    skipped cleanly — email is deleted without any glean action.
 
     Institutional repositories are classified as 'nonpub' because they're
     not the canonical publication: the same paper will normally come
@@ -156,7 +156,7 @@ def classify(paper: Paper) -> str:
 
 
 # DOI prefixes whose entries are preprints (independent of source URL host —
-# useful when classifying an existing Bookends entry by DOI alone).
+# useful when classifying an existing glean entry by DOI alone).
 _PREPRINT_DOI_PREFIXES = {
     '10.48550',  # arxiv
     '10.5194',   # EGU (note: EGU has both preprint and journal DOIs under

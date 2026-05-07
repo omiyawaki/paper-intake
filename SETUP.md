@@ -44,7 +44,7 @@ A launchd agent at `~/Library/LaunchAgents/com.miyawaki.paperintake.plist` runs 
 2. Extracts DOI + abstract + authors (falls back to CrossRef when contentHTML is sparse, e.g. AMS feeds).
 3. Runs each through the 3-LLM consensus relevance filter.
 4. Routes verdicts:
-   - `save` → `worker.py --add <doi>` (full Bookends pipeline)
+   - `save` → `worker.py --add <doi>` (full glean pipeline)
    - `maybe` → appended to `review_queue.md` with reasoning + one-line accept command
    - `skip` → logged, no further action
 5. Tracks processed article IDs in `nnw_processed.json`.
@@ -93,7 +93,7 @@ Scholar alert intake polls iCloud directly via IMAP. Mail.app does not need to b
    python3 ~/tools/paper_intake/mail_imap.py --test-auth
    ```
 
-The launchd polling job runs `worker.py --scan` (via `custom_poller.py --tick`) every 5 minutes — same cadence as RSS. Scholar alerts arriving in iCloud are pulled, classified, and the Bookends pipeline runs. Successful messages are moved to the iCloud Deleted Messages folder; failures stay in INBOX for re-attempt on the next tick.
+The launchd polling job runs `worker.py --scan` (via `custom_poller.py --tick`) every 5 minutes — same cadence as RSS. Scholar alerts arriving in iCloud are pulled, classified, and the glean pipeline runs. Successful messages are moved to the iCloud Deleted Messages folder; failures stay in INBOX for re-attempt on the next tick.
 
 ## Day-to-day use
 
@@ -129,7 +129,7 @@ For every message matching the rule, the worker classifies each paper link insid
 
 | Classification       | Action                                        |
 |----------------------|-----------------------------------------------|
-| journal, new         | quick-add to Bookends; clear abstract; strip bogus pages; fetch PDF; supersession check |
+| journal, new         | quick-add to glean; clear abstract; strip bogus pages; fetch PDF; supersession check |
 | preprint, new        | same as journal — added with preprint marker via DOI prefix |
 | duplicate            | no-op (skip — paper already in library)       |
 | abstract (EGU etc.)  | skip                                          |
@@ -141,7 +141,7 @@ The email is moved to **Deleted Messages** only when every paper inside was hand
 
 ## Supersession (preprint → journal merge)
 
-Preprints are added as regular Bookends entries. When the journal version of the same paper later arrives, the worker detects this and **rewrites the preprint entry's fields in place** with the journal metadata, preserving anything you'd attached to the preprint (citekey, notes, group memberships, downloaded PDF if no journal PDF was fetched). The redundant new entry gets deleted.
+Preprints are added as regular glean entries. When the journal version of the same paper later arrives, the worker detects this and **rewrites the preprint entry's fields in place** with the journal metadata, preserving anything you'd attached to the preprint (citekey, notes, group memberships, downloaded PDF if no journal PDF was fetched). The redundant new entry gets deleted.
 
 Detection (per candidate found by author last-name overlap):
 
@@ -159,7 +159,7 @@ Direction:
 - New preprint + existing journal → drop the new preprint (journal wins).
 - Both same kind → drop the new one (existing wins; avoids churn).
 
-Performance note: supersession runs in under 1 second by sourcing candidates from the bibmatch JSON index (`/Users/miyawaki/Documents/Work/reviews/tools/library_index.json`) instead of querying Bookends one record at a time. The worker keeps the index current by appending each newly-added entry incrementally, so supersession lookups always see worker-added papers. A full bibmatch rebuild is only needed to pick up papers you added to Bookends *manually* (outside the worker). The worker logs a warning if the index file's overall update timestamp is more than 30 days old; rebuild via `python3 /Users/miyawaki/Documents/Work/reviews/tools/bibmatch.py index`.
+Performance note: supersession sources candidate citekeys directly from glean's SQLite index by author-surname overlap, so it runs in well under a second regardless of library size.
 
 ## PDF fetching
 
@@ -170,17 +170,17 @@ After a successful add, the worker tries to fetch the PDF using a headless Chrom
 3. Augment with PDF URLs from CrossRef's `link` field.
 4. For each candidate: load the landing page (clears WAF challenges, sets cookies), then fetch the PDF via the browser's session.
 5. Validate it's a real PDF (`%PDF-` magic, ≥ 20 KB).
-6. Save to `~/Library/Mobile Documents/iCloud~com~sonnysoftware~bot/Documents/Attachments/<Title>.pdf` and set the publication's `attachments` property.
+6. Save to `~/Library/Caches/paper_intake/pdf-staging/<Title>.pdf`, then hand off to glean via `glean attach` (move=True), which relocates the file into `~/Documents/glean/attachments/`.
 
-PDF fetch failure is **non-fatal** — the reference is still added, the email still deletes. The worker logs `PDF NOT FETCHED for <DOI>: tried=[...]. Fetch manually via Bookends > Get PDF > From Internet.` so you can pick those up by hand.
+PDF fetch failure is **non-fatal** — the reference is still added, the email still deletes. The worker logs `PDF NOT FETCHED for <DOI>: tried=[...]. Fetch manually and run \`glean attach <citekey> <path>\`.` so you can pick those up by hand.
 
 ### Known coverage
 
 | Publisher    | Headless chain works? | Notes                                          |
 |--------------|-----------------------|------------------------------------------------|
 | AMS journals | ✓ (xml→pdf via Chromium) | AWS WAF challenge clears with landing-first |
-| Wiley/AGU    | ✗ (Cloudflare blocks) | Bookends' Get PDF > From Internet works       |
-| PNAS         | ✗ (Cloudflare blocks) | Same — fetch manually via Bookends            |
+| Wiley/AGU    | ✗ (Cloudflare blocks) | Fetch manually and `glean attach`             |
+| PNAS         | ✗ (Cloudflare blocks) | Same — fetch manually and `glean attach`      |
 | Nature       | unknown (no sample yet) |                                              |
 
 OA journals without bot protection (eLife, Frontiers, Copernicus-final-publications) generally work. Cloudflare-protected publishers will need manual handling.

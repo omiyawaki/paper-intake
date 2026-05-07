@@ -1,4 +1,4 @@
-"""Detect when a newly-added Bookends entry supersedes an existing one.
+"""Detect when a newly-added glean entry supersedes an existing one.
 
 Typical case: a paper exists as an arxiv preprint; later the journal version
 arrives via another Scholar alert. We want to merge the journal metadata into
@@ -79,10 +79,10 @@ def is_reply_or_erratum(title: str) -> bool:
 # ---------- author handling ----------
 
 def last_names(authors: str) -> set[str]:
-    """Extract normalized surnames from a Bookends `authors` field.
+    """Extract normalized surnames from an `authors` string.
 
-    Bookends stores authors newline-separated, each as 'Last, First' or
-    'Last, F'. Some sources (e.g. CrossRef-imported) may store as 'First Last'.
+    Inputs are newline-separated, each as 'Last, First' or 'Last, F'.
+    Some sources (e.g. CrossRef-imported) may store as 'First Last'.
     We try to be lenient.
     """
     out: set[str] = set()

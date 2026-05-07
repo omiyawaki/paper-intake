@@ -92,7 +92,7 @@ def cmd_reject(args):
 def cmd_accept(args):
     """Capture an explicit accept (separate from the worker --add path which
     captures it automatically). Useful for back-filling decisions on items
-    already added to Bookends earlier."""
+    already added to glean earlier."""
     rec = lookup_filter_verdict(args.doi)
     log_decision(
         args.doi,

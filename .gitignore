@@ -6,6 +6,8 @@ nnw_processed.json
 review_queue.md
 .publisher_lookups_cache.json
 feed_state.json
+digest_events.jsonl
+pending_verify*.json
 
 # Intermediate / draft artifacts
 interests.md.draft*.md

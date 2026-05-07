@@ -1,19 +1,20 @@
-"""PDF acquisition for papers added to Bookends.
+"""PDF acquisition for papers added to glean.
 
 Given a (DOI, publisher URL, title) tuple, try to fetch a PDF and save it
-to the Bookends attachments folder as "Title.pdf". Chain:
+to a local staging directory as "Title.pdf". Chain:
 
     1. Build candidate PDF URLs from publisher patterns + Unpaywall.
     2. For each candidate, launch headless Chromium, load the landing
        page (to clear any WAF challenge / set session cookies), then
        fetch the PDF via the browser's shared cookie jar.
     3. Validate that the response is actually a PDF (%PDF- magic + size).
-    4. Save to attachments folder. Caller sets Bookends attachments property.
+    4. Save to staging dir. Caller hands the staged file to glean via
+       glean_set_attachment(..., move=True).
 
 Known coverage: AMS Journals, open-access journals without Cloudflare.
 Known misses: Wiley/AGU and PNAS (Cloudflare blocks headless Chromium even
 with stealth patches). Failures are logged clearly so the user can fetch
-those manually via Bookends > Get PDF > From Internet.
+those manually and pass the file to `glean attach`.
 """
 from __future__ import annotations
 
@@ -29,8 +30,8 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Optional
 
-BOOKENDS_ATTACHMENTS_DIR = os.path.expanduser(
-    '~/Library/Mobile Documents/iCloud~com~sonnysoftware~bot/Documents/Attachments'
+PDF_STAGING_DIR = os.path.expanduser(
+    '~/Library/Caches/paper_intake/pdf-staging'
 )
 
 SAFARI_UA = (
@@ -308,14 +309,14 @@ def sanitize_title(title: str, max_len: int = 200) -> str:
 
 def save_to_attachments(body: bytes, title: str,
                         dir_path: Optional[str] = None) -> str:
-    if dir_path is None:
-        dir_path = BOOKENDS_ATTACHMENTS_DIR
-    """Save bytes to the attachments folder as '<title>.pdf'. Returns the
-    filename (not full path), suitable for the Bookends attachments property.
+    """Save bytes to the staging folder as '<title>.pdf'. Returns the
+    filename (not full path); the caller passes the full path to glean.
 
     If a file with the same name already exists and is not our new bytes,
     append a numeric suffix.
     """
+    if dir_path is None:
+        dir_path = PDF_STAGING_DIR
     os.makedirs(dir_path, exist_ok=True)
     base = sanitize_title(title)
     name = f'{base}.pdf'
@@ -403,7 +404,7 @@ if __name__ == '__main__':
     ap.add_argument('--doi', required=True)
     ap.add_argument('--url', default='', help='publisher URL from alert')
     ap.add_argument('--title', required=True)
-    ap.add_argument('--out', default=BOOKENDS_ATTACHMENTS_DIR)
+    ap.add_argument('--out', default=PDF_STAGING_DIR)
     args = ap.parse_args()
     res = fetch_pdf(args.doi, args.url, args.title)
     print(json.dumps({
