@@ -27,7 +27,7 @@ from resolver import (
     Paper, parse_alert, classify, resolve_doi, log_unknown_publisher,
     is_preprint_doi, crossref_metadata, normalize_identifier, verify_doi,
 )
-from pdf_fetch import PdfFetcher, fetch_pdf
+from pdf_fetch import PdfFetcher, fetch_pdf, resolve_ams_landing_url
 from supersession import (
     evaluate_pair, last_names, SupersessionVerdict,
 )
@@ -602,15 +602,17 @@ def run_add(identifier: str, dry_run: bool):
         _report([outcome])
         return
 
-    # Build a synthetic Paper. publisher_url is the doi.org redirect — this
+    # Build a synthetic Paper. publisher_url is the doi.org redirect, which
     # routes the PDF candidate chain through doi-prefix-based patterns
-    # (arxiv, Wiley, PNAS, Nature, egusphere, etc.). AMS xml->pdf swap
-    # specifically requires the AMS landing URL; add-by-DOI calls won't
-    # benefit from that — falls through to "fetch manually via Bookends".
+    # (arxiv, Wiley, PNAS, Nature, egusphere, etc.). For AMS DOIs we first
+    # try to resolve the canonical .xml landing URL via redirect-following
+    # so the .xml -> .pdf swap path in build_candidates triggers; on
+    # failure we fall back to https://doi.org/<DOI>.
+    publisher_url = resolve_ams_landing_url(doi) or f'https://doi.org/{doi}'
     paper = Paper(
         title=meta['title'],
         authors_line=meta['authors'].replace('\n', ', '),
-        publisher_url=f'https://doi.org/{doi}',
+        publisher_url=publisher_url,
         source_eml='<cli add>',
         alert_author='<cli add>',
     )

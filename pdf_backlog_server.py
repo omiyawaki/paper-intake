@@ -779,6 +779,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # Read-only JSON feed consumed by the mb-side local UI server.
             # Tailnet-only; no auth. Kept cheap (a few KB) so the mb page
             # can poll every 10s without thinking about caching.
+            #
+            # Reconcile against the glean attachments index on every poll
+            # so the UI reflects live state. PDFs attached out-of-band
+            # (manual `glean attach`, iCloud sync from another machine,
+            # batch backlog runs) drop off without waiting for the daily
+            # digest. Cost is one SQLite read against the glean index.
+            try:
+                pdf_backlog.reconcile()
+            except Exception as e:
+                sys.stderr.write(f'WARN: backlog reconcile failed: {e}\n')
+                sys.stderr.flush()
             self._json(200, {
                 'count': pdf_backlog.count(),
                 'entries': pdf_backlog.list_entries(),

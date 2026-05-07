@@ -48,6 +48,33 @@ class Candidate:
     pdf_url: str
 
 
+def resolve_ams_landing_url(doi: str) -> Optional[str]:
+    """For AMS DOIs (10.1175), follow the doi.org redirect chain with a
+    browser User-Agent to discover the canonical .xml landing URL.
+
+    The AMS .xml -> .pdf swap in build_candidates requires a URL ending in
+    .xml. Email-alert flows already provide that URL, but DOI-based add
+    flows only have https://doi.org/<DOI>, which redirects to /doi/<DOI>
+    on journals.ametsoc.org. AMS does the final redirect to the .xml view
+    server-side, but only for browser-like User-Agents.
+
+    Returns the .xml landing URL on success, or None on any failure.
+    Caller should fall back to https://doi.org/<DOI> in that case.
+    """
+    if not doi.startswith('10.1175/'):
+        return None
+    url = f'https://doi.org/{urllib.parse.quote(doi, safe="/")}'
+    try:
+        req = urllib.request.Request(url, headers={'User-Agent': SAFARI_UA})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            final = r.geturl()
+    except Exception:
+        return None
+    if final.endswith('.xml'):
+        return final
+    return None
+
+
 def build_candidates(doi: str, publisher_url: str) -> list[Candidate]:
     """Return candidate PDF URLs to try, in order of expected success."""
     out: list[Candidate] = []
