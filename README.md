@@ -49,7 +49,7 @@ deploy.sh              rsync code/config to mm without runtime state
 
 interests.md           auto-generated
 interests_context.md   hand-curated
-library_publishers.md  inventory of DOI prefixes in library
+library_publishers.md  local generated DOI-prefix inventory (git-ignored)
 
 install/
   scholar_alerts_handler.applescript  Mail rule handler source

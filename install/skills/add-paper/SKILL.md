@@ -31,7 +31,7 @@ Accepted identifiers (the worker normalizes them to a DOI):
    - Cloudflare-protected (Wiley, PNAS, Nature, etc.): blocked. Worker logs `PDF NOT FETCHED`; attach manually afterward via `glean attach <citekey> <path>` if needed.
    - For an `--add` invocation specifically, the AMS xml→pdf swap path is **not exercised** (it requires the AMS landing URL, which the email flow has but `--add` doesn't). AMS adds via this skill will fall through to "fetch manually".
 7. **Supersession check**: if the new entry looks like the journal version of an existing preprint in the library (or vice versa), merge in place to preserve any user-attached notes / citekey / PDF.
-8. **Regenerate** `library_publishers.md` if any paper was added this run.
+8. **Regenerate** the local, git-ignored `library_publishers.md` if any paper was added this run.
 
 ## Reading the output
 

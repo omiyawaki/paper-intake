@@ -17,7 +17,7 @@ Two intake sources, one downstream pipeline:
   nnw_reader.py            poll NetNewsWire DB and route through filter → worker
   build_interests.py       regenerate interests.md from library via Claude CLI
   decisions.py             user-decision capture for the learning loop
-  inventory.py             regenerate library_publishers.md
+  inventory.py             regenerate local library_publishers.md
   publishers.json          per-publisher URL patterns (human-editable)
   interests.md             auto-generated topic profile from library
   interests_context.md     hand-curated philosophical preferences

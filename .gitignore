@@ -4,6 +4,7 @@
 # Local state files (machine-specific)
 nnw_processed.json
 review_queue.md
+library_publishers.md
 .publisher_lookups_cache.json
 feed_state.json
 digest_events.jsonl
