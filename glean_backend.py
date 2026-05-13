@@ -39,6 +39,7 @@ GLEAN_INDEX = Path(os.environ.get(
 
 _CLI = [GLEAN_PYTHON, "-m", "glean.cli"]
 _TIMEOUT = 60.0
+_ADD_TIMEOUT = 180.0
 
 
 def _run(*args: str, timeout: float = _TIMEOUT) -> tuple[int, str, str]:
@@ -183,7 +184,7 @@ def glean_quick_add(doi: str, title: str = "") -> tuple[Optional[str], bool]:
     was_added=False when a duplicate already existed (exit 4; citekey still returned).
     Returns (None, False) on resolve/network/validation failure.
     """
-    rc, out, _ = _run("add", "--quiet", doi)
+    rc, out, _ = _run("add", "--quiet", doi, timeout=_ADD_TIMEOUT)
     if rc == 0:
         return (out or None), True
     if rc == 4:

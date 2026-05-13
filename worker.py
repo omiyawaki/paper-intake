@@ -377,27 +377,32 @@ def _process_verified_paper(paper: Paper, doi: str, method: str,
     # deleted. User is instructed to fetch manually and attach with glean.
     pdf_filename: Optional[str] = None
     pdf_tried: list[str] = []
-    staging = tempfile.mkdtemp(prefix="paper_intake_pdf_")
-    try:
-        be_title = glean_get_title(pub_id) or paper.title
-        pf = fetch_pdf(doi, paper.publisher_url, be_title, fetcher=fetcher,
-                       dir_path=staging)
-        pdf_tried = pf.tried
-        if pf.filename:
-            pdf_filename = pf.filename
-            src = os.path.join(staging, pdf_filename)
-            if glean_set_attachment(pub_id, src, move=True):
-                log(f'PDF FETCHED for {doi}: "{pdf_filename}" via {pf.candidate_label}')
+    existing_pdf = _glean_main_attachment_path(pub_id)
+    if existing_pdf:
+        pdf_filename = os.path.basename(existing_pdf)
+        log(f'PDF ALREADY ATTACHED for {doi}: "{pdf_filename}"')
+    else:
+        staging = tempfile.mkdtemp(prefix="paper_intake_pdf_")
+        try:
+            be_title = glean_get_title(pub_id) or paper.title
+            pf = fetch_pdf(doi, paper.publisher_url, be_title, fetcher=fetcher,
+                           dir_path=staging)
+            pdf_tried = pf.tried
+            if pf.filename:
+                pdf_filename = pf.filename
+                src = os.path.join(staging, pdf_filename)
+                if glean_set_attachment(pub_id, src, move=True):
+                    log(f'PDF FETCHED for {doi}: "{pdf_filename}" via {pf.candidate_label}')
+                else:
+                    log(f'WARN: set-attachment returned false for {doi}')
             else:
-                log(f'WARN: set-attachment returned false for {doi}')
-        else:
-            log(f'PDF NOT FETCHED for {doi}: tried={pf.tried} ({pf.reason}). '
-                f'Fetch manually via `glean add --quiet <doi>` + `glean attach`.')
-    except Exception as e:
-        log(f'WARN: PDF fetch raised for {doi}: {e}')
-    finally:
-        try: os.rmdir(staging)
-        except OSError: pass
+                log(f'PDF NOT FETCHED for {doi}: tried={pf.tried} ({pf.reason}). '
+                    f'Fetch manually via `glean add --quiet <doi>` + `glean attach`.')
+        except Exception as e:
+            log(f'WARN: PDF fetch raised for {doi}: {e}')
+        finally:
+            try: os.rmdir(staging)
+            except OSError: pass
 
     # Supersession check: did we just add a journal version of an existing
     # preprint, or a redundant preprint of an existing paper?

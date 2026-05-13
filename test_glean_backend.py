@@ -152,6 +152,21 @@ def test_quick_add_duplicate_returns_existing(tmp_library, monkeypatch):
     assert was_added is False
 
 
+def test_quick_add_uses_pdf_fetch_timeout(monkeypatch):
+    calls = []
+
+    def fake_run(*args, timeout):
+        calls.append((args, timeout))
+        return 0, "Smith2026Paper", ""
+
+    monkeypatch.setattr(gb, "_run", fake_run)
+
+    citekey, was_added = gb.glean_quick_add("10.1234/x")
+
+    assert (citekey, was_added) == ("Smith2026Paper", True)
+    assert calls == [(("add", "--quiet", "10.1234/x"), 180.0)]
+
+
 def test_split_review_authors_full_names():
     authors = gb._split_review_authors(
         "Hunter Y. Brown, Daniel T. McCoy, Susannah M. Burrows"
