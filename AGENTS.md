@@ -1,8 +1,8 @@
 # Python environment policy
 
 Use this policy for any project that runs Python on Osamu's local macOS
-machines (`main`, `home`, and `work`). Python on NCAR Derecho has its own
-rules at the bottom.
+machines: `main`, `home`, and `work`. Python on NCAR Derecho has its own rules
+at the bottom.
 
 The goal is one shared, predictable Python setup across machines so envs
 don't accumulate per project.
