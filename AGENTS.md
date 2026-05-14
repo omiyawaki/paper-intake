@@ -1,8 +1,8 @@
 # Python environment policy
 
 Use this policy for any project that runs Python on Osamu's local macOS
-machines (the laptop and the Mac mini `mm`). Python on NCAR Derecho has its
-own rules at the bottom.
+machines (`main`, `home`, and `work`). Python on NCAR Derecho has its own
+rules at the bottom.
 
 The goal is one shared, predictable Python setup across machines so envs
 don't accumulate per project.
@@ -115,11 +115,11 @@ brew update && brew upgrade micromamba
 Don't switch to miniforge3 or conda over this. The shared envs and the
 `~/.zshrc` init block both keep working through the upgrade.
 
-## Don't run `brew` over non-interactive SSH on `mm`
+## Don't run `brew` over non-interactive SSH on `home`
 
-`mm` has no `~/.zprofile` doing `eval "$(brew shellenv)"`, so non-login
-shells (including `ssh mm 'brew …'`) do not see `brew` on PATH. Use the
-full path `/opt/homebrew/bin/brew` for SSH-driven brew operations on `mm`,
+`home` has no `~/.zprofile` doing `eval "$(brew shellenv)"`, so non-login
+shells, including `ssh home 'brew ...'`, do not see `brew` on PATH. Use the
+full path `/opt/homebrew/bin/brew` for SSH-driven brew operations on `home`,
 or fix the profile separately.
 
 ## NCAR Derecho
