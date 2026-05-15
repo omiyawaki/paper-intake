@@ -167,9 +167,19 @@ def build_candidates(doi: str, publisher_url: str) -> list[Candidate]:
             f'https://www.researchsquare.com/article/{rsid}/v1/pdf',
         ))
 
-    # Unpaywall — adds any direct PDF URLs it knows about.
+    # Unpaywall — only publishedVersion (typeset journal copy).
     for up in _unpaywall_pdf_candidates(doi):
         out.append(up)
+
+    # OpenAlex — second opinion against Unpaywall. Same strict
+    # publishedVersion filter; often surfaces locations Unpaywall missed.
+    for oa in _openalex_pdf_candidates(doi):
+        out.append(oa)
+
+    # EuropePMC — publisher-typeset PMC deposits. Skipped if the PMC
+    # entry is an author manuscript.
+    for ep in _europepmc_pdf_candidates(doi):
+        out.append(ep)
 
     # CrossRef `link` field (populated by some publishers).
     for cr in _crossref_link_candidates(doi):
@@ -186,6 +196,17 @@ def build_candidates(doi: str, publisher_url: str) -> list[Candidate]:
 
 
 def _unpaywall_pdf_candidates(doi: str) -> list[Candidate]:
+    """Unpaywall locations that are explicitly the publisher-typeset
+    Version of Record.
+
+    Unpaywall tags each open-access location with a `version` field:
+    "publishedVersion", "acceptedVersion", or "submittedVersion".
+    We accept only "publishedVersion" — i.e., the journal-typeset PDF
+    with the proper layout, page numbers, and final copyediting. The
+    accepted manuscript (post-review LaTeX-rendered author copy) and
+    the submitted preprint are dropped: they're useful objects but
+    they're not what should land as the canonical glean attachment.
+    """
     url = (f'https://api.unpaywall.org/v2/{urllib.parse.quote(doi, safe="/")}'
            f'?email=omiyawaki@icloud.com')
     try:
@@ -195,12 +216,77 @@ def _unpaywall_pdf_candidates(doi: str) -> list[Candidate]:
         return []
     out = []
     for loc in data.get('oa_locations', []):
+        if loc.get('version') != 'publishedVersion':
+            continue
         pdf = loc.get('url_for_pdf')
         if not pdf:
             continue
         landing = loc.get('url_for_landing_page') or pdf
         host = loc.get('host_type') or 'unpaywall'
         out.append(Candidate(f'unpaywall-{host}', landing, pdf))
+    return out
+
+
+def _openalex_pdf_candidates(doi: str) -> list[Candidate]:
+    """OpenAlex locations that are explicitly the publisher Version of Record.
+
+    OpenAlex (https://api.openalex.org/works/doi:<doi>) returns a list
+    of `locations` (and a `best_oa_location`), each carrying a `version`
+    field with the same values Unpaywall uses. Same strict filter:
+    only "publishedVersion" qualifies.
+    """
+    url = f'https://api.openalex.org/works/doi:{urllib.parse.quote(doi, safe="/")}'
+    try:
+        req = urllib.request.Request(url, headers={
+            'User-Agent': 'paper-intake/0.1 (mailto:omiyawaki@icloud.com)'
+        })
+        with urllib.request.urlopen(req, timeout=10) as r:
+            data = json.load(r)
+    except Exception:
+        return []
+    out = []
+    seen_urls: set[str] = set()
+    for loc in data.get('locations') or []:
+        if loc.get('version') != 'publishedVersion':
+            continue
+        pdf = loc.get('pdf_url')
+        landing = loc.get('landing_page_url') or pdf
+        if not pdf or pdf in seen_urls:
+            continue
+        seen_urls.add(pdf)
+        out.append(Candidate('openalex-publishedVersion', landing, pdf))
+    return out
+
+
+def _europepmc_pdf_candidates(doi: str) -> list[Candidate]:
+    """EuropePMC PMC-published copies that are NOT author manuscripts.
+
+    EuropePMC indexes (a) author-deposited manuscripts (typically still
+    in single-column LaTeX layout) and (b) the publisher-typeset PDFs
+    when the publisher participates in Europe PMC's full-text feed.
+    The `isAuthorManuscript` flag distinguishes them; we only want
+    (b). For records that pass the filter, the typeset PDF lives at
+    https://europepmc.org/articles/<PMCID>?pdf=render which serves
+    application/pdf directly.
+    """
+    api = (f'https://www.ebi.ac.uk/europepmc/webservices/rest/search'
+           f'?query=DOI:{urllib.parse.quote(doi, safe="")}'
+           f'&format=json&resultType=core')
+    try:
+        with urllib.request.urlopen(api, timeout=10) as r:
+            data = json.load(r)
+    except Exception:
+        return []
+    out = []
+    for hit in (data.get('resultList') or {}).get('result', []) or []:
+        if (hit.get('isAuthorManuscript') or 'N') == 'Y':
+            continue
+        pmcid = hit.get('pmcid')
+        if not pmcid:
+            continue
+        landing = f'https://europepmc.org/article/PMC/{pmcid}'
+        pdf = f'https://europepmc.org/articles/{pmcid}?pdf=render'
+        out.append(Candidate('europepmc-publishedVersion', landing, pdf))
     return out
 
 
