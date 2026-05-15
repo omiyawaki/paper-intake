@@ -50,7 +50,7 @@ MAX_UPLOAD_BYTES = 200 * 1024 * 1024   # 200 MB — more headroom than mm's
 INTAKE_DIR = Path.home() / 'Documents' / 'glean' / 'intake'
 LOG_PATH = Path.home() / 'Library' / 'Logs' / 'paper-intake-frontend.log'
 
-MM_BASE = 'http://mm.tail5169ee.ts.net:8765'
+MM_BASE = 'http://home.tail5169ee.ts.net:8765'
 MM_API_URL = f'{MM_BASE}/api/backlog'
 MM_HEALTH_URL = f'{MM_BASE}/health'
 MM_FETCH_TIMEOUT_S = 4
