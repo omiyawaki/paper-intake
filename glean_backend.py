@@ -129,6 +129,13 @@ def glean_find_by_title_and_doi(title: str, doi: str) -> Optional[str]:
     DOIs are unique identifiers; a DOI hit is authoritative regardless of
     title. Title is accepted to match the old Bookends signature but not used.
     Comparison is case-insensitive (RFC 3986 DOI resolution rules).
+
+    If the SQLite index points at a citekey whose YAML file is missing on
+    disk, treat the index as stale and return None so the caller can
+    re-create the record. This guards against the failure mode where the
+    YAML is deleted (manual rm, partial migration, etc.) but the index
+    isn't refreshed: workers would otherwise loop forever reporting
+    "duplicate" and PDF attach would fail with "not found: <citekey>".
     """
     if not doi:
         return None
@@ -136,7 +143,13 @@ def glean_find_by_title_and_doi(title: str, doi: str) -> Optional[str]:
         row = c.execute(
             "SELECT citekey FROM records WHERE lower(doi) = lower(?)", (doi,)
         ).fetchone()
-    return row[0] if row else None
+    if not row:
+        return None
+    citekey = row[0]
+    yaml_path = GLEAN_LIBRARY / "records" / f"{citekey}.yaml"
+    if not yaml_path.is_file():
+        return None
+    return citekey
 
 
 def glean_find_by_title_only(title: str) -> list[str]:

@@ -3,7 +3,7 @@
 # Only syncs code + config. Never touches runtime state, logs, or lock files.
 set -e
 
-DEST="mm:tools/paper_intake/"
+DEST="home:tools/paper_intake/"
 SRC="$(dirname "$0")/"
 
 rsync -av \
