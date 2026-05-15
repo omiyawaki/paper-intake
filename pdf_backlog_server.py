@@ -1110,12 +1110,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
             target_ck = entry.get('citekey') or ''
             target_doi = entry.get('doi') or ''
             if not target_ck:
-                self._log_event(f'result=no_citekey entry_key={key}')
-                try: tmp_path.unlink()
-                except Exception: pass
-                return self._json(200, {'ok': False, 'error': 'no_citekey',
-                                        'extracted_doi': extracted_doi,
-                                        'detail': 'backlog entry has no citekey'})
+                # Backlog entries can land in pdf_backlog.json with an
+                # empty citekey when the intake worker added them before
+                # glean's SQLite index had reflected the just-created
+                # record. Heal on the fly: look the citekey up by DOI now.
+                # If the index has it, attach succeeds (and the next
+                # pdf_backlog.add for this DOI will store the real citekey).
+                healed = pdf_backlog.citekey_for_doi(target_doi)
+                if healed:
+                    self._log_event(
+                        f'healed empty citekey: doi={target_doi} -> {healed}'
+                    )
+                    target_ck = healed
+                else:
+                    self._log_event(f'result=no_citekey entry_key={key}')
+                    try: tmp_path.unlink()
+                    except Exception: pass
+                    return self._json(200, {'ok': False, 'error': 'no_citekey',
+                                            'extracted_doi': extracted_doi,
+                                            'detail': 'backlog entry has no citekey'})
         else:
             # Citekey override — look up the DOI for the later remove() call.
             for k, entry in pdf_backlog._load().items():
