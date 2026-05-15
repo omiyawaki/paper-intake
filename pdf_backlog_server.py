@@ -63,7 +63,10 @@ def _entry_for_doi(doi: str) -> dict:
 PORT = 8765
 BIND = '0.0.0.0'
 
-MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB ceiling
+MAX_UPLOAD_BYTES = 200 * 1024 * 1024  # 200 MB ceiling — matches frontend.py.
+# Some Wiley-distributed articles bundle source code or supplementary data
+# inside the PDF and routinely exceed 100 MB (Redelsperger 2026 in QJ was
+# 177 MB this session); the old 50 MB ceiling 413'd them.
 UPLOAD_DIR = Path('/tmp/paper_intake_uploads')
 UPLOAD_DIR.mkdir(exist_ok=True)
 
