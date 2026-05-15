@@ -72,6 +72,23 @@ GLEAN_PYTHON = str(Path.home() / 'tools' / 'glean' / '.venv' / 'bin' / 'python')
 
 DOI_REGEX = re.compile(r'\b10\.\d{4,9}/[-._;()/:A-Z0-9]+', re.IGNORECASE)
 
+# Repository / data DOI prefixes that occasionally appear in article PDFs
+# (cited datasets, deposited code, software releases). They are valid DOIs
+# but are never the host article's own DOI, so anchoring an /attach match
+# to one drops the wrong PDF on the wrong record. Keep the list focused on
+# prefixes we've actually seen mis-extract; broaden as needed.
+_DATASET_DOI_PREFIXES: set[str] = {
+    '10.5281',   # Zenodo
+    '10.24381',  # Copernicus Climate Data Store
+    '10.7289',   # NOAA NCEI
+    '10.6084',   # figshare
+    '10.17605',  # OSF
+    '10.5061',   # Dryad
+    '10.7910',   # Harvard Dataverse
+    '10.1594',   # PANGAEA
+    '10.5067',   # NASA EOSDIS DAACs
+}
+
 
 # ---------- CSS ----------
 
@@ -575,13 +592,33 @@ def _parse_multipart_file(body: bytes, boundary: str) -> tuple[bytes, str, str]:
 
 
 def _extract_doi(pdf_path: Path) -> str:
-    """Run pdftotext over the whole document and return the first DOI
-    match. Empty string on failure.
+    """Run pdftotext over the whole document and return the first
+    plausible article DOI. Empty string on failure.
 
     We scan every page rather than just the front matter because
     publishers tuck the DOI in different places — AMS journals
     sometimes bury it below a long abstract; others put it only in
     the footer of page 1; a few only show it on the last page.
+
+    Two edge cases the naïve "first regex match wins" version got wrong:
+
+    1. PNAS cover-page footers print
+           https://www.pnas.org/lookup/suppl/doi:10.1073/pnas.
+           2600021123
+       with the article-ID portion wrapped onto the next line. The
+       character class allows a trailing period but not the following
+       newline, so the first match comes back as "10.1073/pnas" — a
+       prefix-only stub that matches no backlog entry. The article's
+       real DOI appears intact later in the same PDF; we skip matches
+       whose suffix is too short or has no digits to land on it.
+
+    2. Some article PDFs cite a deposited dataset/code release (Zenodo,
+       figshare, Copernicus CDS, …) before printing their own DOI. The
+       regex finds the dataset DOI first and we attach the article PDF
+       to nothing. Filter those out by prefix.
+
+    If every candidate is rejected by both filters, fall back to the
+    first raw match so the failure mode at least matches the old code.
     """
     try:
         r = subprocess.run(
@@ -592,11 +629,21 @@ def _extract_doi(pdf_path: Path) -> str:
         return ''
     if r.returncode != 0:
         return ''
+    for m in DOI_REGEX.finditer(r.stdout):
+        candidate = m.group(0).rstrip('.,;)')
+        prefix, _, suffix = candidate.partition('/')
+        if not suffix:
+            continue
+        if prefix.lower() in _DATASET_DOI_PREFIXES:
+            continue
+        # Truncation guard: real article DOIs have ≥ 5 chars after the
+        # slash and always contain at least one digit (the article ID).
+        # "10.1073/pnas" — the PNAS line-wrap truncation — fails both.
+        if len(suffix) < 5 or not any(c.isdigit() for c in suffix):
+            continue
+        return candidate
     m = DOI_REGEX.search(r.stdout)
-    if not m:
-        return ''
-    doi = m.group(0).rstrip('.,;)')
-    return doi
+    return m.group(0).rstrip('.,;)') if m else ''
 
 
 def _glean_attach(citekey: str, pdf_path: Path) -> tuple[bool, str]:
