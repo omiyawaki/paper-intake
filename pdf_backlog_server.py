@@ -765,6 +765,104 @@ def _start_state_watcher() -> None:
     threading.Thread(target=loop, daemon=True, name='state-watcher').start()
 
 
+# ---------- background backfill ----------
+#
+# The backlog is supposed to drain itself: whenever a new entry lands in
+# pdf_backlog.json (either from the email-fed worker or from an /attach
+# upload that failed to match), we should automatically try to fetch a
+# Version-of-Record PDF for it. That work belongs on the always-on home
+# backend, not on whichever Mac happens to have the Glean app open. The
+# loop below polls the backlog every BACKFILL_TICK_S, picks up any DOI-
+# bearing entry that hasn't been retried in the last BACKFILL_RETRY_S
+# seconds, and runs `glean backfill-pdfs --citekey <ck>` as a subprocess.
+# Single-threaded, so Playwright (sync API, not thread-safe) only ever
+# has one Chromium context alive at a time. Successful attaches drop
+# the entry out of the backlog via pdf_backlog.remove(); failed attempts
+# update last_attempt_at via pdf_backlog.add(), giving us the retry
+# cooldown automatically.
+#
+# Why not subscribe to the existing SSE 'intake-changed' fan-out instead
+# of polling: the SSE broadcaster is internal-only (it pushes to client
+# HTTP responses, not to in-process listeners), and polling at 60 s is
+# already cheaper than the cost of one Chromium launch.
+
+BACKFILL_TICK_S = 60
+BACKFILL_RETRY_S = 30 * 60   # don't retry the same entry more than once / 30 min
+BACKFILL_PER_RUN_TIMEOUT_S = 600
+
+def _start_backfill_worker() -> None:
+    """Spawn a daemon thread that automatically drains the backlog.
+
+    For each DOI-bearing entry whose last_attempt_at is older than
+    BACKFILL_RETRY_S, invoke `glean backfill-pdfs --citekey <ck>` in a
+    subprocess and let glean drive paper_intake's PdfFetcher. Logs a
+    one-liner per attempt; full subprocess output is suppressed unless
+    BACKFILL_VERBOSE=1 is set in the environment."""
+    import datetime
+    import os
+    verbose = bool(os.environ.get('BACKFILL_VERBOSE'))
+
+    def _parse_iso(ts: str) -> float:
+        if not ts:
+            return 0.0
+        try:
+            return datetime.datetime.fromisoformat(
+                ts.replace('Z', '+00:00')
+            ).timestamp()
+        except Exception:
+            return 0.0
+
+    def _run_one(citekey: str) -> None:
+        try:
+            r = subprocess.run(
+                [GLEAN_PYTHON, '-m', 'glean.cli', 'backfill-pdfs',
+                 '--citekey', citekey],
+                capture_output=True, text=True,
+                timeout=BACKFILL_PER_RUN_TIMEOUT_S,
+            )
+        except Exception as e:
+            print(f'[backfill] {citekey}: subprocess error: {e}', flush=True)
+            return
+        out = (r.stdout or '').strip()
+        outcome = 'unknown'
+        for line in out.splitlines():
+            if line.startswith(('attached\t', 'queued\t', 'failed\t', 'skipped\t')):
+                outcome = line.split('\t', 1)[0]
+        print(f'[backfill] {citekey}: {outcome}', flush=True)
+        if verbose:
+            print(out, flush=True)
+
+    def loop() -> None:
+        # Don't fire immediately on startup; let the state-watcher seed
+        # itself first, and let any in-flight /attach uploads finish.
+        time.sleep(15)
+        while True:
+            try:
+                data = pdf_backlog._load()
+                now = time.time()
+                for entry in data.values():
+                    citekey = entry.get('citekey') or ''
+                    doi = entry.get('doi') or ''
+                    if not citekey or not doi:
+                        # Skip no-DOI entries (books / non-DOI items) and
+                        # empty-citekey entries (caller will heal those
+                        # at /attach time when a real PDF arrives).
+                        continue
+                    last_at = _parse_iso(entry.get('last_attempt_at') or '')
+                    if last_at and (now - last_at) < BACKFILL_RETRY_S:
+                        continue
+                    _run_one(citekey)
+                    # Process one entry per tick so we never queue several
+                    # Chromium launches in parallel; the next tick picks
+                    # up the next eligible entry.
+                    break
+            except Exception as e:
+                print(f'[backfill] loop error: {e}', flush=True)
+            time.sleep(BACKFILL_TICK_S)
+
+    threading.Thread(target=loop, daemon=True, name='backfill-worker').start()
+
+
 # ---------- HTTP ----------
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -1186,6 +1284,7 @@ class ThreadedServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
 
 def main():
     _start_state_watcher()
+    _start_backfill_worker()
     with ThreadedServer((BIND, PORT), Handler) as srv:
         print(f'pdf_backlog_server listening on {BIND}:{PORT}', flush=True)
         srv.serve_forever()
