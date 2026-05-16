@@ -18,6 +18,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Optional
@@ -26,6 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from resolver import (
     Paper, parse_alert, classify, resolve_doi, log_unknown_publisher,
     is_preprint_doi, crossref_metadata, normalize_identifier, verify_doi,
+    investigate_doi,
 )
 from pdf_fetch import PdfFetcher, fetch_pdf, resolve_ams_landing_url
 from supersession import (
@@ -707,15 +709,19 @@ def _process_retry_queue(already_added_dois: set[str], dry_run: bool,
     """Walk due entries of pending_verify.json. For each, re-run CrossRef
     verification. If the DOI is now indexed, feed the paper into the
     post-verify pipeline and remove it from the queue. If still failing,
-    reschedule on exponential backoff (or give up after MAX_RETRIES).
+    reschedule on the watchlist cadence (or hand off to investigate after
+    6 months).
 
     Returns synthetic EmailOutcome objects (one per due entry) so the
-    tick summary and report include retry activity.
+    tick summary and report include retry activity. Watchlist-phase polls
+    return an outcome with status='watchlist_silent' which is filtered
+    out before digest emission — silent polling is the whole point.
     """
     due = retry_queue.due_entries()
     if due:
         log(f'RETRY QUEUE: {len(due)} entries due this tick '
-            f'({len(retry_queue.all_entries())} total queued)')
+            f'({len(retry_queue.all_entries())} total queued, '
+            f'{retry_queue.watchlist_count()} on watchlist)')
     else:
         return []
 
@@ -733,45 +739,140 @@ def _process_retry_queue(already_added_dois: set[str], dry_run: bool,
         )
 
         ok, cr_title = verify_doi(e.doi, e.title)
+        prior_phase = retry_queue.phase_of(e)
+
         if not ok:
             reason = (f'still 404 / title mismatch: "{cr_title[:80]}"'
                       if cr_title else 'still 404')
             if dry_run:
+                # In dry-run we mirror the pre-update phase rather than
+                # the post-update one; without state writes we can't
+                # show a transition.
+                status = ('queued_retry' if prior_phase == 'fast'
+                          else 'watchlist_silent')
                 outcome.paper_outcomes.append(PaperOutcome(
-                    paper, 'queued_retry', doi=e.doi, method=e.method,
+                    paper, status, doi=e.doi, method=e.method,
                     detail=f'[dry-run] {reason}'))
                 outcomes.append(outcome)
                 continue
-            updated = retry_queue.reschedule_failure(
+
+            new_phase, updated = retry_queue.reschedule_failure(
                 e.message_id, e.doi, reason)
-            if updated is None:
-                log(f'RETRY EXHAUSTED: {e.doi} ({e.title[:60]}). '
-                    f'Moved to pending_verify_gaveup.json after '
-                    f'{retry_queue.MAX_RETRIES} attempts. Manual review needed.')
+
+            if new_phase == 'investigate':
+                log(f'WATCHLIST HORIZON: {e.doi} ({e.title[:60]}) reached '
+                    f'6 months without CrossRef indexing it. Moved to '
+                    f'pending_verify_investigate.json for the deeper '
+                    f'resolution pass on next tick.')
                 outcome.paper_outcomes.append(PaperOutcome(
-                    paper, 'failed_verify', doi=e.doi, method=e.method,
-                    detail=f'gave up after {retry_queue.MAX_RETRIES} retries: {reason}'))
-            else:
-                retries_left = retry_queue.MAX_RETRIES - updated.retry_count
-                log(f'RETRY {updated.retry_count}/{retry_queue.MAX_RETRIES} '
-                    f'failed for {e.doi}: {reason}. '
-                    f'Next retry in '
-                    f'{retry_queue.RETRY_DELAYS_S[updated.retry_count] // 3600}h '
-                    f'({retries_left} retries left).')
+                    paper, 'queued_investigate', doi=e.doi, method=e.method,
+                    detail='moved to investigate queue after 6 months on watchlist'))
+            elif new_phase == 'fast':
+                next_delay_h = retry_queue.RETRY_DELAYS_S[
+                    updated.retry_count] // 3600
+                log(f'RETRY {updated.retry_count}/'
+                    f'{retry_queue.FAST_RETRY_COUNT} failed for {e.doi}: '
+                    f'{reason}. Next retry in {next_delay_h}h.')
                 outcome.paper_outcomes.append(PaperOutcome(
                     paper, 'queued_retry', doi=e.doi, method=e.method,
+                    detail=reason))
+            else:
+                # watchlist phase: silent poll. We log it for ops triage
+                # but tag the outcome 'watchlist_silent' so the digest
+                # skips it (per-poll noise is exactly what the watchlist
+                # phase was introduced to eliminate).
+                log(f'WATCHLIST: {e.doi} still 404 '
+                    f'(retry_count={updated.retry_count}, '
+                    f'age={(time.time() - e.first_seen) / 86400:.0f}d). '
+                    f'Next check in {retry_queue.WATCHLIST_INTERVAL_S // 86400}d.')
+                outcome.paper_outcomes.append(PaperOutcome(
+                    paper, 'watchlist_silent', doi=e.doi, method=e.method,
                     detail=reason))
             outcomes.append(outcome)
             continue
 
         # Verified this time. Run the standard post-verify pipeline.
         log(f'RETRY SUCCESS: {e.doi} now verifies '
-            f'(after {e.retry_count} prior attempts). Processing as normal add.')
+            f'(after {e.retry_count} prior attempts, phase={prior_phase}). '
+            f'Processing as normal add.')
         po = _process_verified_paper(
             paper, e.doi, e.method, already_added_dois, dry_run, fetcher)
         outcome.paper_outcomes.append(po)
         if not dry_run and po.status in {'added', 'duplicate'}:
             retry_queue.mark_success(e.message_id, e.doi)
+        outcomes.append(outcome)
+
+    return outcomes
+
+
+def _process_investigate_queue(already_added_dois: set[str], dry_run: bool,
+                               fetcher: Optional[PdfFetcher]
+                               ) -> list[EmailOutcome]:
+    """Run the deeper resolution pass on entries that have been on the
+    watchlist for 6 months without CrossRef confirming the DOI.
+
+    For each due entry, try CrossRef DOI again, CrossRef title-search,
+    OpenAlex by DOI, and EuropePMC by DOI (via resolver.investigate_doi).
+    On a confirmed match — even at a corrected DOI — feed the paper into
+    the standard post-verify pipeline. Otherwise move the entry to
+    pending_verify_manual.json and emit a single needs_manual digest
+    event so the user gets one alert per unresolvable paper, not a
+    nightly stream of 'still 404' noise.
+    """
+    due = retry_queue.due_investigate_entries()
+    if not due:
+        return []
+    log(f'INVESTIGATE QUEUE: {len(due)} entries due '
+        f'({len(retry_queue.all_investigate_entries())} total pending '
+        f'investigation)')
+
+    outcomes: list[EmailOutcome] = []
+    for e in due:
+        paper = Paper(
+            title=e.title, authors_line=e.authors_line,
+            publisher_url=e.publisher_url,
+            source_eml='<investigate queue>', alert_author=e.alert_author,
+        )
+        outcome = EmailOutcome(
+            message_id=e.message_id,
+            eml_path='<investigate queue>',
+            subject=f'INVESTIGATE: {e.subject}',
+        )
+
+        if dry_run:
+            outcome.paper_outcomes.append(PaperOutcome(
+                paper, 'queued_investigate', doi=e.doi, method=e.method,
+                detail='[dry-run] would run deeper resolution pass'))
+            outcomes.append(outcome)
+            continue
+
+        result = investigate_doi(e.doi, e.title, e.authors_line)
+        if result.doi:
+            log(f'INVESTIGATE SUCCESS: {e.doi} resolved via {result.source} '
+                f'(matched title: "{result.matched_title[:60]}"). '
+                f'{result.notes}')
+            method = e.method
+            if result.doi.lower() != e.doi.lower():
+                method = f'{e.method}+{result.source}'
+                log(f'INVESTIGATE NOTE: DOI corrected '
+                    f'{e.doi} -> {result.doi} via {result.source}')
+            po = _process_verified_paper(
+                paper, result.doi, method,
+                already_added_dois, dry_run, fetcher)
+            outcome.paper_outcomes.append(po)
+            if po.status in {'added', 'duplicate'}:
+                retry_queue.mark_success(e.message_id, e.doi)
+            outcomes.append(outcome)
+            continue
+
+        log(f'INVESTIGATE FAILED: {e.doi} ({e.title[:60]}) unresolved '
+            f'after deeper pass. Moved to pending_verify_manual.json — '
+            f'needs human review.')
+        retry_queue.reschedule_investigate_failure(
+            e.message_id, e.doi, result.notes)
+        outcome.paper_outcomes.append(PaperOutcome(
+            paper, 'needs_manual', doi=e.doi, method=e.method,
+            detail=result.notes))
         outcomes.append(outcome)
 
     return outcomes
@@ -798,12 +899,23 @@ def run_scan(dry_run: bool):
     outcomes = []
     handled_messages = []  # every scanned message, moved to Trash regardless of outcome
     fetcher = None if dry_run else PdfFetcher()
+    if not dry_run:
+        # One-shot legacy migration: pre-watchlist gaveup entries are now
+        # handled by the investigate sweep. Safe to call every tick — it's
+        # a no-op once the legacy file is gone.
+        moved = retry_queue.migrate_legacy_gaveup()
+        if moved:
+            log(f'MIGRATION: moved {moved} legacy gaveup entries into '
+                f'pending_verify_investigate.json')
     try:
         # Retry previously-queued DOIs before the fresh IMAP scan. Running
         # first means any just-indexed DOI is seen by the batch-dedup set
         # before a new alert for the same paper would ask us to add it twice.
         retry_outcomes = _process_retry_queue(added_dois, dry_run, fetcher)
         outcomes.extend(retry_outcomes)
+        investigate_outcomes = _process_investigate_queue(
+            added_dois, dry_run, fetcher)
+        outcomes.extend(investigate_outcomes)
 
         for m in messages:
             with tempfile.NamedTemporaryFile('w', suffix='.eml', delete=False) as f:
@@ -848,6 +960,12 @@ def _emit_digest_events(outcomes: list['EmailOutcome']):
     """
     for oc in outcomes:
         for p in oc.paper_outcomes:
+            if p.status == 'watchlist_silent':
+                # Watchlist polls intentionally skip the digest — see
+                # _process_retry_queue's docstring. digest.py renders a
+                # weekly summary count from retry_queue directly, so the
+                # user still sees that papers are being watched.
+                continue
             try:
                 digest_state.append(
                     kind='scholar',
@@ -905,6 +1023,12 @@ def _report(outcomes: list[EmailOutcome]):
             tally[p.status] = tally.get(p.status, 0) + 1
     print('\n=== Scholar alerts worker summary ===')
     for oc in outcomes:
+        # Watchlist-silent polls are expected nightly noise once an entry
+        # ages past the fast retry schedule. The status is captured in
+        # the tally and in worker.log but it doesn't earn a per-email
+        # block in the summary.
+        if all(p.status == 'watchlist_silent' for p in oc.paper_outcomes):
+            continue
         print(f'\n[msg={oc.message_id or oc.eml_path}] {oc.subject} '
               f'({"clean" if oc.all_clean else "RETAINED"})')
         for p in oc.paper_outcomes:

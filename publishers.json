@@ -41,13 +41,13 @@
     {
       "name": "nature",
       "host_contains": "nature.com",
-      "url_pattern": "nature\\.com/articles/([a-zA-Z]+\\d+(?:[a-zA-Z\\-0-9]*\\d)?)",
+      "url_pattern": "nature\\.com/articles/([a-zA-Z]+\\d+(?:[a-zA-Z\\-0-9]*[a-zA-Z0-9])?)",
       "doi_template": "10.1038/{1}",
       "status": "validated",
-      "last_verified": "2026-04-13",
-      "sample_url": "https://www.nature.com/articles/s43247-026-03484-1",
-      "sample_doi": "10.1038/s43247-026-03484-1",
-      "notes": "Nature article IDs are alphanumeric+hyphen only (e.g. s43247-026-03484-1, nature03284, nclimate3055). Excluding _ and . prevents matching trailing junk like _reference.pdf."
+      "last_verified": "2026-05-16",
+      "sample_url": "https://www.nature.com/articles/s41586-026-10474-y",
+      "sample_doi": "10.1038/s41586-026-10474-y",
+      "notes": "Nature article IDs are alphanumeric+hyphen only (e.g. s41586-026-10474-y, s43247-026-03484-1, nature03284). The trailing char in the article-ID-style IDs is a checksum letter or digit (often -y/-z for Nature and Scientific Reports). Earlier rule required the trailing char to be a digit, which silently dropped the letter from s41xxx IDs and produced CrossRef 404s. Excluding _ and . prevents matching trailing junk like _reference.pdf."
     },
     {
       "name": "arxiv-abs",

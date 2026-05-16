@@ -29,6 +29,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 import digest_state
 import pdf_backlog
+import retry_queue
 
 # Each machine (mb and mm) runs its own localhost server on :8765.
 # Reading mail on mb → the link opens mb's local UI (instant; uploads
@@ -42,6 +43,7 @@ MSMTP = '/opt/homebrew/bin/msmtp'
 
 # Ordering for per-bucket detail sections — noteworthy stuff first.
 PRIORITY = [
+    ('scholar', 'needs_manual'),
     ('scholar', 'added'),
     ('rss', 'added'),
     ('scholar', 'failed_unknown_publisher'),
@@ -50,6 +52,7 @@ PRIORITY = [
     ('rss', 'save_failed'),
     ('rss', 'filter_failed'),
     ('scholar', 'queued_retry'),
+    ('scholar', 'queued_investigate'),
     ('rss', 'maybe'),
     ('scholar', 'duplicate'),
     ('rss', 'skip'),
@@ -68,9 +71,11 @@ STATUS_STYLE = {
     'failed_unknown_publisher':  ('bad',   '✗', 'unknown pub'),
     'failed_error':              ('bad',   '✗', 'error'),
     'failed_verify':             ('bad',   '✗', 'verify fail'),
+    'needs_manual':              ('bad',   '🔍', 'needs review'),
     'save_failed':               ('bad',   '✗', 'save fail'),
     'filter_failed':             ('warn',  '!', 'filter err'),
     'queued_retry':              ('warn',  '⏳', 'queued'),
+    'queued_investigate':        ('warn',  '⏳', 'investigating'),
     'maybe':                     ('warn',  '?', 'maybe'),
     'duplicate':                 ('muted', '=', 'dup'),
     'skip':                      ('muted', '·', 'skip'),
@@ -98,6 +103,23 @@ def _doi_link(doi: str) -> str:
 
 # ---------- plain-text fallback ----------
 
+def _watchlist_stats() -> dict:
+    """Snapshot of the verification-queue state. We surface counts (not
+    individual papers) so the user notices growth without re-reading the
+    same titles every day."""
+    import time as _t
+    now = _t.time()
+    active = retry_queue.all_entries()
+    fast = sum(1 for e in active
+               if retry_queue.phase_of(e, now) == 'fast')
+    watch = sum(1 for e in active
+                if retry_queue.phase_of(e, now) == 'watchlist')
+    investigate = len(retry_queue.all_investigate_entries())
+    manual = len(retry_queue.all_manual_entries())
+    return {'fast': fast, 'watchlist': watch,
+            'investigate': investigate, 'manual': manual}
+
+
 def _fmt_text(events: list[dict]) -> str:
     buckets: dict[tuple, list[dict]] = {}
     for e in events:
@@ -111,6 +133,23 @@ def _fmt_text(events: list[dict]) -> str:
         span = f'{events[0].get("ts", "?")} → {events[-1].get("ts", "?")}'
         lines.append(f'Span: {span}')
     lines.append('')
+
+    wl = _watchlist_stats()
+    if wl['fast'] or wl['watchlist'] or wl['investigate'] or wl['manual']:
+        lines.append('Verification queue:')
+        if wl['fast']:
+            lines.append(f'  fast retry           {wl["fast"]:3} '
+                         f'(within first 7d, hourly to weekly recheck)')
+        if wl['watchlist']:
+            lines.append(f'  watchlist            {wl["watchlist"]:3} '
+                         f'(silent weekly polling, up to 6 months)')
+        if wl['investigate']:
+            lines.append(f'  awaiting investigate {wl["investigate"]:3} '
+                         f'(next worker tick runs deeper resolution)')
+        if wl['manual']:
+            lines.append(f'  needs your eyes      {wl["manual"]:3} '
+                         f'(see pending_verify_manual.json)')
+        lines.append('')
 
     lines.append('Summary:')
     for key in sorted(buckets):
@@ -335,6 +374,36 @@ def _backlog_line_html() -> str:
     )
 
 
+def _watchlist_line_html() -> str:
+    """One-line snapshot of the verification-queue state. Empty if the
+    queue is empty across all phases."""
+    wl = _watchlist_stats()
+    total = wl['fast'] + wl['watchlist'] + wl['investigate'] + wl['manual']
+    if total == 0:
+        return ''
+    parts = []
+    if wl['fast']:
+        parts.append(f'<span class="t-muted">⏳ {wl["fast"]} fast</span>')
+    if wl['watchlist']:
+        parts.append(f'<span class="t-muted">👁 {wl["watchlist"]} watchlist</span>')
+    if wl['investigate']:
+        parts.append(
+            f'<span class="accent-warn" style="font-weight:600;">'
+            f'🔍 {wl["investigate"]} to investigate</span>'
+        )
+    if wl['manual']:
+        parts.append(
+            f'<span class="accent-bad" style="font-weight:600;">'
+            f'⚠ {wl["manual"]} need{"s" if wl["manual"] == 1 else ""} your eyes</span>'
+        )
+    return (
+        f'<div style="margin:6px 0 6px 0;font-size:12px;">'
+        f'<span class="t-muted">verification queue: </span>'
+        + ' &middot; '.join(parts)
+        + '</div>'
+    )
+
+
 def _fmt_html(events: list[dict]) -> str:
     buckets: dict[tuple, list[dict]] = {}
     for e in events:
@@ -351,6 +420,7 @@ def _fmt_html(events: list[dict]) -> str:
     sections = ''.join(_section_html(k, buckets[k]) for k in ordered)
     summary = _summary_strip(buckets) if buckets else ''
     backlog_line = _backlog_line_html()
+    watchlist_line = _watchlist_line_html()
 
     host = _esc(socket.gethostname())
 
@@ -371,6 +441,7 @@ def _fmt_html(events: list[dict]) -> str:
   </div>
   <div style="margin-bottom:6px;">{summary}</div>
   {backlog_line}
+  {watchlist_line}
   {sections}
   <div class="t-muted" style="margin-top:32px;font-size:11px;">
     Sent by digest.py on {host}. Pending events archived to

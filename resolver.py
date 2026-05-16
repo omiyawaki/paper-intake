@@ -189,6 +189,24 @@ def is_preprint_doi(doi: str) -> bool:
 
 _PUBLISHERS_CACHE = None
 
+# Some publisher landing-page URLs append a format selector to the DOI
+# path itself (e.g. degruyterbrill ".../doi/10.1515/zna-2026-0041/html").
+# The generic-doi-segment regex captures everything up to ?#/whitespace,
+# so these tails bleed into the matched DOI and CrossRef 404s. Strip them
+# defensively after extraction — these tokens are never part of a real DOI.
+_DOI_FORMAT_SUFFIXES = ('/html', '/pdf', '/full', '/abstract', '/abs',
+                        '/meta', '/epub', '/epdf', '/xml')
+
+
+def _strip_doi_format_suffix(doi: str) -> str:
+    if not doi:
+        return doi
+    lower = doi.lower()
+    for suf in _DOI_FORMAT_SUFFIXES:
+        if lower.endswith(suf):
+            return doi[: -len(suf)]
+    return doi
+
 
 def load_publishers() -> list[dict]:
     global _PUBLISHERS_CACHE
@@ -229,7 +247,7 @@ def doi_from_url(url: str) -> tuple[Optional[str], Optional[str], bool]:
                 doi = entry['doi_template'].format(*groups)
             except (IndexError, KeyError):
                 continue
-            return doi, entry['name'], verify_skip
+            return _strip_doi_format_suffix(doi), entry['name'], verify_skip
 
         if method == 'fetch_citation_doi':
             # Optional landing URL rewrite:
@@ -467,6 +485,98 @@ def verify_doi(doi: str, expected_title: str,
         return False, f'crossref error: {e}'
     cr_title = (data.get('message', {}).get('title') or [''])[0]
     return _title_similar(expected_title, cr_title), cr_title
+
+
+def _title_from_openalex(doi: str, timeout: float = 10.0) -> Optional[str]:
+    """Return the title OpenAlex has on file for a DOI, or None on miss.
+
+    OpenAlex sometimes carries papers that CrossRef hasn't ingested yet,
+    especially Nature/Springer journals during their cataloguing lag.
+    """
+    api = f'https://api.openalex.org/works/doi:{urllib.parse.quote(doi, safe="/")}'
+    try:
+        req = urllib.request.Request(api, headers={
+            'User-Agent': 'paper-intake/0.1 (mailto:omiyawaki@icloud.com)'
+        })
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.load(r)
+    except Exception:
+        return None
+    return data.get('title') or data.get('display_name') or None
+
+
+def _title_from_europepmc(doi: str, timeout: float = 10.0) -> Optional[str]:
+    """Return the title EuropePMC has for a DOI, or None on miss."""
+    api = ('https://www.ebi.ac.uk/europepmc/webservices/rest/search'
+           f'?query=DOI:{urllib.parse.quote(doi)}&format=json&pageSize=1')
+    try:
+        req = urllib.request.Request(api, headers={
+            'User-Agent': 'paper-intake/0.1 (mailto:omiyawaki@icloud.com)'
+        })
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.load(r)
+    except Exception:
+        return None
+    results = (data.get('resultList') or {}).get('result') or []
+    if not results:
+        return None
+    return results[0].get('title')
+
+
+@dataclass
+class InvestigateResult:
+    doi: Optional[str]      # resolved DOI (may differ from original if title-search caught a mismatch)
+    source: str             # 'crossref' | 'crossref-title' | 'openalex' | 'europepmc' | 'unresolved'
+    matched_title: str = '' # remote title used to confirm the match
+    notes: str = ''
+
+
+def investigate_doi(doi: str, expected_title: str,
+                    authors_line: str = '') -> InvestigateResult:
+    """Deeper resolution pass for an entry that's been failing CrossRef
+    verification for ~6 months. Tries:
+
+      1. CrossRef DOI lookup (one more shot in case lag finally cleared).
+      2. CrossRef title query (catches URL→DOI extraction errors that
+         left a bogus DOI in the active queue).
+      3. OpenAlex by DOI (Springer-Nature lag often clears here first).
+      4. EuropePMC by DOI (PMC-deposited papers).
+
+    Each path requires the remote title to match the queued title — we
+    don't trust a name without that round-trip. The result's source
+    distinguishes how the DOI was confirmed.
+    """
+    ok, cr_title = verify_doi(doi, expected_title)
+    if ok:
+        return InvestigateResult(doi, 'crossref', cr_title,
+                                 'CrossRef now indexes this DOI')
+
+    surname = first_author_surname(authors_line) if authors_line else ''
+    alt_doi = doi_from_crossref(expected_title, surname)
+    if alt_doi:
+        ok2, cr_title2 = verify_doi(alt_doi, expected_title)
+        if ok2:
+            note = ('CrossRef title-search returned a different DOI; '
+                    'the original was likely a URL-extraction artifact'
+                    if alt_doi.lower() != doi.lower()
+                    else 'CrossRef title-search confirmed the original DOI')
+            return InvestigateResult(alt_doi, 'crossref-title', cr_title2, note)
+
+    oa_title = _title_from_openalex(doi)
+    if oa_title and _title_similar(expected_title, oa_title):
+        return InvestigateResult(doi, 'openalex', oa_title,
+                                 'OpenAlex has the paper but CrossRef does not')
+
+    ep_title = _title_from_europepmc(doi)
+    if ep_title and _title_similar(expected_title, ep_title):
+        return InvestigateResult(doi, 'europepmc', ep_title,
+                                 'EuropePMC has the paper but CrossRef does not')
+
+    return InvestigateResult(
+        None, 'unresolved',
+        notes=('no source confirmed the DOI after 6 months; '
+               'metadata likely needs human review'),
+    )
 
 
 # ---------- top-level resolver ----------
