@@ -1,4 +1,4 @@
-"""Pending-verification retry queue + watchlist.
+"""Pending-verification retry queue + investigate handoff.
 
 When a DOI is extracted successfully but CrossRef 404s on verification
 (the paper is real but not yet indexed — common for fresh preprints
@@ -9,27 +9,35 @@ inbox forever, re-scanned every tick. Instead we:
   2. Delete the Scholar alert from the inbox (metadata is preserved here)
   3. Retry CrossRef verification on a schedule
 
-The lifecycle has three phases:
+Horizons are calibrated against actual observed lag, not a worst-case
+guess. Sampling worker.log + digest_events.jsonl across the system's
+history showed *zero* queued-retry entries that ever resolved via
+CrossRef catching up — every one turned out to be a URL-extraction bug
+producing a DOI that doesn't exist anywhere. Public CrossRef SLA puts
+typical journal-DOI ingestion at hours to ~2 days; long-tail cases
+clear within a few weeks. So the fast 13-day schedule already covers
+almost all real lag, and the rest is much more likely to be addressable
+via OpenAlex / EuropePMC than by waiting another month.
+
+The lifecycle has three states:
 
   * fast        — first 6 attempts on a sub-week schedule (1h, 4h, 12h,
-                  1d, 3d, 7d). Catches typical CrossRef-lag of hours
-                  to a day. Each failure shows up in the digest as a
+                  1d, 3d, 7d, summing to ~12 days). CrossRef DOI lookup
+                  only. Each failure shows up in the digest as a
                   queued_retry event.
-  * watchlist   — after the fast schedule, the entry keeps polling on a
-                  slow cadence (weekly) until either CrossRef resolves
-                  it or 6 months elapse since first_seen. These polls
-                  are silent — no digest event per poll, just a weekly
-                  summary count.
-  * investigate — at the 6-month mark, the entry moves to
-                  pending_verify_investigate.json. The worker runs a
-                  deeper resolution attempt (broader CrossRef title
-                  query, OpenAlex by DOI, EuropePMC by DOI). If any of
-                  those confirms the paper, it's added. If not, the
-                  entry moves to pending_verify_manual.json and the
-                  user is notified once via the digest. After 6 months
-                  without a match, the metadata is likely wrong (not
-                  just CrossRef-lag), so this state is where a human
-                  should look.
+  * investigate — after fast retries fail, the entry moves to
+                  pending_verify_investigate.json and is run through the
+                  deeper resolution pass (CrossRef title-search +
+                  OpenAlex by DOI + EuropePMC by DOI) on the very next
+                  worker tick. If any source confirms the paper — even
+                  at a corrected DOI — it's added. If not, the entry
+                  keeps polling weekly on the same deeper pass for up
+                  to 30 more days, silent in the digest.
+  * manual      — after ~45 days total (12 fast + ~30 investigate),
+                  the entry moves to pending_verify_manual.json and
+                  the user gets a one-shot needs_manual digest event.
+                  At this point the paper isn't in any source we
+                  query, so it likely needs human eyes.
 """
 from __future__ import annotations
 
@@ -49,7 +57,7 @@ MANUAL_PATH = os.path.join(TOOL_DIR, 'pending_verify_manual.json')
 LEGACY_GAVEUP_PATH = os.path.join(TOOL_DIR, 'pending_verify_gaveup.json')
 
 # Fast schedule. Index = retry_count (0-based). After retry_count >=
-# len(RETRY_DELAYS_S), the entry is in watchlist phase.
+# len(RETRY_DELAYS_S), the entry is moved to the investigate file.
 RETRY_DELAYS_S = [
     1 * 3600,    # 1 h
     4 * 3600,    # 4 h
@@ -60,13 +68,18 @@ RETRY_DELAYS_S = [
 ]
 FAST_RETRY_COUNT = len(RETRY_DELAYS_S)
 
-# Watchlist cadence: poll silently every week once fast retries are done.
-WATCHLIST_INTERVAL_S = 7 * 86400
+# After the deeper investigate pass first misses, retry it weekly. The
+# pass is more thorough than the fast schedule's CrossRef-DOI-only check
+# (it also queries CrossRef title-search, OpenAlex, EuropePMC), so a
+# weekly cadence is roughly the sweet spot — anything that's going to
+# resolve usually does within 1-2 of these polls.
+INVESTIGATE_INTERVAL_S = 7 * 86400
 
-# Hand off to investigate after 6 months since first_seen, regardless of
-# how many polls have occurred. Crossref lag rarely exceeds weeks; past
-# this horizon the metadata itself is suspect.
-INVESTIGATE_AFTER_S = 180 * 86400
+# Total horizon from first_seen before an entry is escalated to manual.
+# ~12 days of fast retries + ~30 days of weekly investigate polls.
+# Past ~45 days, the paper isn't in CrossRef, OpenAlex, or EuropePMC —
+# a human needs to look at why.
+MANUAL_AFTER_S = 45 * 86400
 
 
 @dataclass
@@ -107,14 +120,18 @@ def _key(message_id: str, doi: str) -> str:
 # Public phase classification ---------------------------------------------
 
 def phase_of(entry: QueueEntry, now: Optional[float] = None) -> str:
-    """Return 'fast' | 'watchlist' | 'investigate' for a queue entry."""
+    """Phase of an entry in the *active* (pending_verify.json) queue.
+
+    Only 'fast' should ever be returned for entries that come from this
+    file under the new design — anything past the fast schedule has been
+    moved to the investigate file. The function still returns 'fast' vs
+    'overdue' for diagnostic purposes (an 'overdue' result indicates a
+    stale entry that should have been moved on the last tick)."""
     if now is None:
         now = time.time()
     if entry.retry_count < FAST_RETRY_COUNT:
         return 'fast'
-    if now - entry.first_seen >= INVESTIGATE_AFTER_S:
-        return 'investigate'
-    return 'watchlist'
+    return 'overdue'
 
 
 # Enqueue / dequeue --------------------------------------------------------
@@ -177,11 +194,9 @@ def all_manual_entries() -> list[QueueEntry]:
     return [QueueEntry(**v) for v in _load(MANUAL_PATH).values()]
 
 
-def watchlist_count(now: Optional[float] = None) -> int:
-    """How many active entries are past the fast schedule (silent polling)."""
-    if now is None:
-        now = time.time()
-    return sum(1 for e in all_entries() if phase_of(e, now) == 'watchlist')
+def investigate_count() -> int:
+    """How many entries are in the investigate file (fresh + watchlist polls)."""
+    return len(all_investigate_entries())
 
 
 def remove(message_id: str, doi: str) -> bool:
@@ -202,12 +217,13 @@ def remove(message_id: str, doi: str) -> bool:
 
 def reschedule_failure(message_id: str, doi: str,
                        reason: str) -> tuple[str, Optional[QueueEntry]]:
-    """Failure callback for the active queue.
+    """Failure callback for the active (fast-retry) queue.
 
     Returns (phase, entry):
         ('fast',        entry)  — still in fast retry phase, scheduled again
-        ('watchlist',   entry)  — moved into / still in watchlist (silent poll)
-        ('investigate', entry)  — crossed the 6-month mark, moved to investigate
+        ('investigate', entry)  — fast schedule exhausted; entry moved to the
+                                  investigate file with next_retry=now, so
+                                  the next worker tick runs the deeper pass.
 
     The entry is the post-update QueueEntry in every case.
     """
@@ -221,49 +237,62 @@ def reschedule_failure(message_id: str, doi: str,
     e['last_retry'] = now
     e['last_reason'] = reason
 
-    # Past the 6-month horizon: hand off to investigate, no more polls here.
-    if now - e['first_seen'] >= INVESTIGATE_AFTER_S:
-        e['next_retry'] = now  # ready for the next investigate sweep
-        inv = _load(INVESTIGATE_PATH)
-        inv[key] = e
-        _save(INVESTIGATE_PATH, inv)
-        del q[key]
-        _save(QUEUE_PATH, q)
-        return 'investigate', QueueEntry(**e)
-
     if e['retry_count'] < FAST_RETRY_COUNT:
-        delay = RETRY_DELAYS_S[e['retry_count']]
-        next_phase = 'fast'
-    else:
-        delay = WATCHLIST_INTERVAL_S
-        next_phase = 'watchlist'
-    e['next_retry'] = now + delay
-    q[key] = e
+        e['next_retry'] = now + RETRY_DELAYS_S[e['retry_count']]
+        q[key] = e
+        _save(QUEUE_PATH, q)
+        return 'fast', QueueEntry(**e)
+
+    # Fast schedule done — hand off to investigate immediately. The
+    # deeper resolution pass (CrossRef title-search + OpenAlex +
+    # EuropePMC) is what actually catches the kinds of cases that
+    # remain at this point, so there's no value in extra blind CrossRef
+    # DOI polls.
+    e['next_retry'] = now
+    inv = _load(INVESTIGATE_PATH)
+    inv[key] = e
+    _save(INVESTIGATE_PATH, inv)
+    del q[key]
     _save(QUEUE_PATH, q)
-    return next_phase, QueueEntry(**e)
+    return 'investigate', QueueEntry(**e)
 
 
 def reschedule_investigate_failure(message_id: str, doi: str,
-                                   reason: str) -> Optional[QueueEntry]:
-    """Failure callback for the investigate queue: the deeper resolution
-    pass failed too. Move the entry to the manual file (one-shot user
-    notification) and return the post-move entry."""
+                                   reason: str) -> tuple[str, Optional[QueueEntry]]:
+    """Failure callback for the investigate queue.
+
+    Returns (phase, entry):
+        ('watchlist', entry) — under the manual horizon; rescheduled for
+                               a weekly investigate poll. Silent in the
+                               digest.
+        ('manual',    entry) — past the manual horizon (~45 days from
+                               first_seen); entry moved to the manual
+                               file. Caller should emit a needs_manual
+                               digest event.
+    """
     now = time.time()
     inv = _load(INVESTIGATE_PATH)
     key = _key(message_id, doi)
     if key not in inv:
-        return None
+        return 'unknown', None
     e = inv[key]
     e['retry_count'] = int(e.get('retry_count', 0)) + 1
     e['last_retry'] = now
     e['last_reason'] = reason
-    e['next_retry'] = now  # not used in manual file but keep the field valid
-    manual = _load(MANUAL_PATH)
-    manual[key] = e
-    _save(MANUAL_PATH, manual)
-    del inv[key]
+
+    if now - e['first_seen'] >= MANUAL_AFTER_S:
+        e['next_retry'] = now
+        manual = _load(MANUAL_PATH)
+        manual[key] = e
+        _save(MANUAL_PATH, manual)
+        del inv[key]
+        _save(INVESTIGATE_PATH, inv)
+        return 'manual', QueueEntry(**e)
+
+    e['next_retry'] = now + INVESTIGATE_INTERVAL_S
+    inv[key] = e
     _save(INVESTIGATE_PATH, inv)
-    return QueueEntry(**e)
+    return 'watchlist', QueueEntry(**e)
 
 
 def mark_success(message_id: str, doi: str):

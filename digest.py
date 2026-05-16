@@ -107,17 +107,10 @@ def _watchlist_stats() -> dict:
     """Snapshot of the verification-queue state. We surface counts (not
     individual papers) so the user notices growth without re-reading the
     same titles every day."""
-    import time as _t
-    now = _t.time()
-    active = retry_queue.all_entries()
-    fast = sum(1 for e in active
-               if retry_queue.phase_of(e, now) == 'fast')
-    watch = sum(1 for e in active
-                if retry_queue.phase_of(e, now) == 'watchlist')
+    fast = len(retry_queue.all_entries())
     investigate = len(retry_queue.all_investigate_entries())
     manual = len(retry_queue.all_manual_entries())
-    return {'fast': fast, 'watchlist': watch,
-            'investigate': investigate, 'manual': manual}
+    return {'fast': fast, 'investigate': investigate, 'manual': manual}
 
 
 def _fmt_text(events: list[dict]) -> str:
@@ -135,19 +128,17 @@ def _fmt_text(events: list[dict]) -> str:
     lines.append('')
 
     wl = _watchlist_stats()
-    if wl['fast'] or wl['watchlist'] or wl['investigate'] or wl['manual']:
+    if wl['fast'] or wl['investigate'] or wl['manual']:
         lines.append('Verification queue:')
         if wl['fast']:
-            lines.append(f'  fast retry           {wl["fast"]:3} '
-                         f'(within first 7d, hourly to weekly recheck)')
-        if wl['watchlist']:
-            lines.append(f'  watchlist            {wl["watchlist"]:3} '
-                         f'(silent weekly polling, up to 6 months)')
+            lines.append(f'  fast retry      {wl["fast"]:3} '
+                         f'(within first ~12d, hourly to weekly CrossRef checks)')
         if wl['investigate']:
-            lines.append(f'  awaiting investigate {wl["investigate"]:3} '
-                         f'(next worker tick runs deeper resolution)')
+            lines.append(f'  investigate     {wl["investigate"]:3} '
+                         f'(deeper pass: CrossRef title-search + OpenAlex '
+                         f'+ EuropePMC, weekly silent polls up to ~45d)')
         if wl['manual']:
-            lines.append(f'  needs your eyes      {wl["manual"]:3} '
+            lines.append(f'  needs your eyes {wl["manual"]:3} '
                          f'(see pending_verify_manual.json)')
         lines.append('')
 
@@ -378,18 +369,16 @@ def _watchlist_line_html() -> str:
     """One-line snapshot of the verification-queue state. Empty if the
     queue is empty across all phases."""
     wl = _watchlist_stats()
-    total = wl['fast'] + wl['watchlist'] + wl['investigate'] + wl['manual']
+    total = wl['fast'] + wl['investigate'] + wl['manual']
     if total == 0:
         return ''
     parts = []
     if wl['fast']:
         parts.append(f'<span class="t-muted">⏳ {wl["fast"]} fast</span>')
-    if wl['watchlist']:
-        parts.append(f'<span class="t-muted">👁 {wl["watchlist"]} watchlist</span>')
     if wl['investigate']:
         parts.append(
             f'<span class="accent-warn" style="font-weight:600;">'
-            f'🔍 {wl["investigate"]} to investigate</span>'
+            f'🔍 {wl["investigate"]} investigating</span>'
         )
     if wl['manual']:
         parts.append(

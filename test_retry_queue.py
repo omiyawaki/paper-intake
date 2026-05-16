@@ -61,74 +61,63 @@ class TestRetryQueuePhases(unittest.TestCase):
             e.next_retry - time.time(), retry_queue.RETRY_DELAYS_S[0],
             delta=5)
 
-    def test_fast_phase_uses_existing_schedule(self):
+    def test_fast_schedule_then_investigate_handoff(self):
         self._enqueue()
-        # Six failures → still in fast on the first five, transitions to
-        # watchlist on the sixth.
+        # First 5 failures stay in fast on the existing schedule.
         for i in range(retry_queue.FAST_RETRY_COUNT - 1):
             phase, entry = retry_queue.reschedule_failure(
                 'm1', '10.1/foo', f'fail {i}')
             self.assertEqual(phase, 'fast')
             self.assertEqual(entry.retry_count, i + 1)
+        # The 6th failure hands off to investigate immediately. No more
+        # fast retries, no waiting.
         phase, entry = retry_queue.reschedule_failure(
             'm1', '10.1/foo', 'fail final-fast')
-        self.assertEqual(phase, 'watchlist')
-        self.assertEqual(entry.retry_count, retry_queue.FAST_RETRY_COUNT)
-
-    def test_watchlist_polls_silently_forever_until_investigate_horizon(self):
-        self._enqueue()
-        # Burn fast retries
-        for _ in range(retry_queue.FAST_RETRY_COUNT):
-            retry_queue.reschedule_failure('m1', '10.1/foo', 'fail')
-        # Several more failures should stay in watchlist phase
-        for _ in range(5):
-            phase, entry = retry_queue.reschedule_failure(
-                'm1', '10.1/foo', 'still 404')
-            self.assertEqual(phase, 'watchlist')
-            # Watchlist delay is weekly
-            self.assertAlmostEqual(
-                entry.next_retry - time.time(),
-                retry_queue.WATCHLIST_INTERVAL_S,
-                delta=5)
-
-    def test_investigate_handoff_at_6_month_mark(self):
-        self._enqueue()
-        # Backdate first_seen past the investigate horizon
-        import json
-        with open(retry_queue.QUEUE_PATH) as f:
-            data = json.load(f)
-        key = list(data.keys())[0]
-        data[key]['first_seen'] = (
-            time.time() - retry_queue.INVESTIGATE_AFTER_S - 60)
-        with open(retry_queue.QUEUE_PATH, 'w') as f:
-            json.dump(data, f)
-
-        phase, entry = retry_queue.reschedule_failure(
-            'm1', '10.1/foo', 'still 404')
         self.assertEqual(phase, 'investigate')
-        # And it should have moved to the investigate file
+        self.assertEqual(entry.retry_count, retry_queue.FAST_RETRY_COUNT)
+        # Removed from the active queue, lives in investigate now with
+        # next_retry ≈ now so the next worker tick picks it up.
+        self.assertEqual(retry_queue.all_entries(), [])
         inv = retry_queue.all_investigate_entries()
         self.assertEqual(len(inv), 1)
-        self.assertEqual(inv[0].doi, '10.1/foo')
-        # Removed from the active queue
-        self.assertEqual(retry_queue.all_entries(), [])
+        self.assertAlmostEqual(inv[0].next_retry, time.time(), delta=5)
 
-    def test_investigate_failure_moves_to_manual(self):
-        # Seed an investigate entry directly
+    def test_investigate_failure_within_horizon_stays_in_watchlist(self):
+        # Burn fast retries to put the entry in the investigate file.
         self._enqueue()
+        for _ in range(retry_queue.FAST_RETRY_COUNT):
+            retry_queue.reschedule_failure('m1', '10.1/foo', 'fail')
+        # Several investigate misses within the manual horizon should
+        # stay in the investigate file with weekly cadence.
+        for _ in range(3):
+            phase, entry = retry_queue.reschedule_investigate_failure(
+                'm1', '10.1/foo', 'no source matched')
+            self.assertEqual(phase, 'watchlist')
+            self.assertAlmostEqual(
+                entry.next_retry - time.time(),
+                retry_queue.INVESTIGATE_INTERVAL_S,
+                delta=5)
+        self.assertEqual(len(retry_queue.all_investigate_entries()), 1)
+        self.assertEqual(len(retry_queue.all_manual_entries()), 0)
+
+    def test_investigate_failure_past_horizon_moves_to_manual(self):
+        # Burn fast retries to put the entry in the investigate file.
+        self._enqueue()
+        for _ in range(retry_queue.FAST_RETRY_COUNT):
+            retry_queue.reschedule_failure('m1', '10.1/foo', 'fail')
+        # Backdate first_seen so the manual horizon is in the past.
         import json
-        with open(retry_queue.QUEUE_PATH) as f:
+        with open(retry_queue.INVESTIGATE_PATH) as f:
             data = json.load(f)
         key = list(data.keys())[0]
         data[key]['first_seen'] = (
-            time.time() - retry_queue.INVESTIGATE_AFTER_S - 60)
-        with open(retry_queue.QUEUE_PATH, 'w') as f:
+            time.time() - retry_queue.MANUAL_AFTER_S - 60)
+        with open(retry_queue.INVESTIGATE_PATH, 'w') as f:
             json.dump(data, f)
-        retry_queue.reschedule_failure('m1', '10.1/foo', 'still 404')
 
-        entry = retry_queue.reschedule_investigate_failure(
+        phase, entry = retry_queue.reschedule_investigate_failure(
             'm1', '10.1/foo', 'no source matched')
-        self.assertIsNotNone(entry)
+        self.assertEqual(phase, 'manual')
         self.assertEqual(len(retry_queue.all_manual_entries()), 1)
         self.assertEqual(len(retry_queue.all_investigate_entries()), 0)
 
