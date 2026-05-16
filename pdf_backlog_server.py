@@ -64,6 +64,10 @@ PORT = 8765
 BIND = '0.0.0.0'
 
 MAX_UPLOAD_BYTES = 200 * 1024 * 1024  # 200 MB ceiling — matches frontend.py.
+# Rare-but-legitimate uploads (e.g., NCA4 ~190 MB once Wayback is mirrored,
+# IPCC AR6 WG1 ~250 MB) need a higher cap. /attach?large=1 lifts the ceiling
+# to 2 GiB; deliberate operator override, not exposed to the in-app uploader.
+MAX_UPLOAD_BYTES_LARGE = 2 * 1024 * 1024 * 1024
 # Some Wiley-distributed articles bundle source code or supplementary data
 # inside the PDF and routinely exceed 100 MB (Redelsperger 2026 in QJ was
 # 177 MB this session); the old 50 MB ceiling 413'd them.
@@ -1114,10 +1118,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._json(500, {'ok': False, 'error': str(e)})
             return self._json(200, {'ok': True, 'author': author,
                                     'newly_dismissed': ok})
-        if self.path != '/attach':
+        from urllib.parse import urlparse as _urlparse, parse_qs as _qs
+        parsed = _urlparse(self.path)
+        if parsed.path != '/attach':
             self.send_response(404)
             self.end_headers()
             return
+        qs = _qs(parsed.query)
+        allow_large = qs.get('large', ['0'])[0] in ('1', 'true', 'yes')
+        ceiling = MAX_UPLOAD_BYTES_LARGE if allow_large else MAX_UPLOAD_BYTES
 
         ctype = self.headers.get('Content-Type', '')
         if not ctype.startswith('multipart/form-data'):
@@ -1131,7 +1140,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             length = int(self.headers.get('Content-Length', '0'))
         except ValueError:
             length = 0
-        if length <= 0 or length > MAX_UPLOAD_BYTES:
+        if length <= 0 or length > ceiling:
             return self._json(413, {'ok': False, 'error': 'payload too large or missing'})
 
         body = self.rfile.read(length)
