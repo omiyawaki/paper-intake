@@ -45,7 +45,7 @@ nnw_reader.py          poll NNW DB → filter → worker
 decisions.py           user-decision capture (CLI: accept / reject / show)
 eval_filter.py         labeled-set evaluation harness for the filter
 recover_state.py       rebuild feed_state.json from live feed contents
-deploy.sh              rsync code/config to mm without runtime state
+deploy.sh              rsync code/config to the backend host work without runtime state
 
 interests.md           auto-generated
 interests_context.md   hand-curated
