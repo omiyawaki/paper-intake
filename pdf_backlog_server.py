@@ -957,6 +957,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # backlog page renders these above the PDF backlog with
             # Add / Skip buttons.
             try:
+                review_queue.reconcile()
                 entries = review_queue.parse()
             except Exception as e:
                 return self._json(500, {'error': f'parse failed: {e}'})

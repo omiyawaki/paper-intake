@@ -99,6 +99,125 @@ def parse() -> list[dict]:
     return out
 
 
+def _normalize_doi(doi: str) -> str:
+    return (doi or '').strip().lower()
+
+
+def _load_library_dois() -> set[str]:
+    try:
+        from glean_backend import glean_all_dois
+    except Exception:
+        return set()
+    try:
+        return {_normalize_doi(doi) for doi in glean_all_dois() if doi}
+    except Exception:
+        return set()
+
+
+def _load_decision_dois() -> set[str]:
+    try:
+        from decisions import DECISIONS_PATH
+    except Exception:
+        return set()
+    path = Path(DECISIONS_PATH)
+    if not path.exists():
+        return set()
+    out: set[str] = set()
+    try:
+        import json
+        with path.open() as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                doi = _normalize_doi(entry.get('doi', ''))
+                if doi:
+                    out.add(doi)
+    except Exception:
+        return set()
+    return out
+
+
+def _write_chunks(chunks: list[str]) -> None:
+    new_text = ''.join('## ' + c.rstrip() + '\n\n' for c in chunks)
+    if new_text and not new_text.startswith('\n'):
+        new_text = '\n' + new_text
+    tmp = QUEUE_PATH.with_suffix('.tmp')
+    tmp.write_text(new_text)
+    tmp.replace(QUEUE_PATH)
+
+
+def reconcile(library_dois: Optional[set[str]] = None,
+              decision_dois: Optional[set[str]] = None) -> dict[str, int]:
+    """Drop stale maybe entries before exposing the review queue.
+
+    Entries are considered stale when their DOI is already present in the
+    Glean library, has already received a user decision, or appears more
+    than once in the queue. Matching is case-insensitive by DOI.
+    """
+    if not QUEUE_PATH.exists():
+        return {
+            'kept': 0,
+            'removed': 0,
+            'removed_duplicates': 0,
+            'removed_library': 0,
+            'removed_decided': 0,
+        }
+
+    library = {
+        _normalize_doi(doi)
+        for doi in (library_dois if library_dois is not None
+                    else _load_library_dois())
+        if doi
+    }
+    decisions = {
+        _normalize_doi(doi)
+        for doi in (decision_dois if decision_dois is not None
+                    else _load_decision_dois())
+        if doi
+    }
+    chunks = _split_entries(QUEUE_PATH.read_text())
+    seen: set[str] = set()
+    kept: list[str] = []
+    stats = {
+        'kept': 0,
+        'removed': 0,
+        'removed_duplicates': 0,
+        'removed_library': 0,
+        'removed_decided': 0,
+    }
+
+    for chunk in chunks:
+        entry = _entry_to_dict(chunk)
+        doi = _normalize_doi((entry or {}).get('doi', ''))
+        if not doi:
+            kept.append(chunk)
+            stats['kept'] += 1
+            continue
+        if doi in library:
+            stats['removed'] += 1
+            stats['removed_library'] += 1
+            continue
+        if doi in decisions:
+            stats['removed'] += 1
+            stats['removed_decided'] += 1
+            continue
+        if doi in seen:
+            stats['removed'] += 1
+            stats['removed_duplicates'] += 1
+            continue
+        seen.add(doi)
+        kept.append(chunk)
+        stats['kept'] += 1
+
+    if stats['removed']:
+        _write_chunks(kept)
+    return stats
+
+
 def count() -> int:
     return len(parse())
 
@@ -121,10 +240,5 @@ def remove_by_doi(doi: str) -> bool:
         kept.append(chunk)
     if not removed:
         return False
-    new_text = ''.join('## ' + c.rstrip() + '\n\n' for c in kept)
-    if new_text and not new_text.startswith('\n'):
-        new_text = '\n' + new_text
-    tmp = QUEUE_PATH.with_suffix('.tmp')
-    tmp.write_text(new_text)
-    tmp.replace(QUEUE_PATH)
+    _write_chunks(kept)
     return True
