@@ -385,23 +385,42 @@ class PdfFetcher:
             try:
                 r = self._ctx.request.get(c.pdf_url, timeout=timeout_ms)
             except Exception:
-                return None
-            if r.status != 200:
-                return None
-            ct = (r.headers.get('content-type') or '').lower()
-            if 'pdf' not in ct:
-                return None
-            try:
-                body = r.body()
-            except Exception:
-                return None
-            if not body[:5].startswith(b'%PDF-'):
-                return None
-            if len(body) < 20_000:  # sanity: real PDFs are > ~20KB
-                return None
-            return body
+                r = None
+            body = self._validate_pdf_response(r)
+            if body is not None:
+                return body
+            # Atypon-style CDNs (Annual Reviews, Cell Press / Elsevier, …)
+            # refuse the API-style ctx.request.get with a 403 but happily
+            # stream the same URL to a full page navigation as a download.
+            # When the API path comes back empty, fall through to the
+            # download path before giving up — this rescues open-access
+            # PDFs whose Unpaywall location is one of those endpoints
+            # without us needing a per-publisher allowlist.
+            return self._fetch_via_download(page, c.pdf_url, timeout_ms)
         finally:
             page.close()
+
+    @staticmethod
+    def _validate_pdf_response(r) -> Optional[bytes]:
+        """Apply the request-API success criteria: 200, PDF content-type,
+        real %PDF- header, and ≥20 KB. Returns the body on success or
+        None on any failure (including a None response from a request
+        that raised). Shared by try_candidate's primary path and any
+        future caller that wants the same guard."""
+        if r is None or r.status != 200:
+            return None
+        ct = (r.headers.get('content-type') or '').lower()
+        if 'pdf' not in ct:
+            return None
+        try:
+            body = r.body()
+        except Exception:
+            return None
+        if not body[:5].startswith(b'%PDF-'):
+            return None
+        if len(body) < 20_000:  # sanity: real PDFs are > ~20KB
+            return None
+        return body
 
     @staticmethod
     def _fetch_via_download(page, pdf_url: str,
