@@ -675,14 +675,24 @@ def _extract_doi(pdf_path: Path) -> str:
         return doi
     try:
         r = subprocess.run(
-            [PDFTOTEXT, str(pdf_path), '-'],
+            [PDFTOTEXT, '-raw', str(pdf_path), '-'],
             capture_output=True, text=True, timeout=30,
         )
     except Exception:
         return ''
     if r.returncode != 0:
         return ''
-    return _pick_doi(r.stdout)
+    # pdftotext's default mode silently strips end-of-line hyphens it
+    # decides are word-wrap artifacts, breaking DOIs whose suffix wraps
+    # at a hyphen (Annual Reviews' `annurev-environ-112321-081911` came
+    # back as `annurev-environ-112321081911`). The `-raw` mode preserves
+    # the hyphen but leaves the newline that breaks the regex match.
+    # Rejoin "<hyphen><newline>" → "<hyphen>" so the regex can walk
+    # straight through. Only joining at a literal hyphen is safe: the
+    # DOI character class includes "-" so a wrap there is the only
+    # case where the next-line continuation is part of the same DOI.
+    text = re.sub(r'-\n', '-', r.stdout)
+    return _pick_doi(text)
 
 
 def _glean_attach(citekey: str, pdf_path: Path) -> tuple[bool, str]:
