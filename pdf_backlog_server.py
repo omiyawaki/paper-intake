@@ -75,6 +75,7 @@ UPLOAD_DIR = Path('/tmp/paper_intake_uploads')
 UPLOAD_DIR.mkdir(exist_ok=True)
 
 PDFTOTEXT = '/opt/homebrew/bin/pdftotext'
+PDFINFO = '/opt/homebrew/bin/pdfinfo'
 GLEAN_PYTHON = str(Path.home() / 'tools' / 'glean' / '.venv' / 'bin' / 'python')
 
 DOI_REGEX = re.compile(r'\b10\.\d{4,9}/[-._;()/:A-Z0-9]+', re.IGNORECASE)
@@ -598,45 +599,12 @@ def _parse_multipart_file(body: bytes, boundary: str) -> tuple[bytes, str, str]:
     return file_bytes, filename, citekey
 
 
-def _extract_doi(pdf_path: Path) -> str:
-    """Run pdftotext over the whole document and return the first
-    plausible article DOI. Empty string on failure.
-
-    We scan every page rather than just the front matter because
-    publishers tuck the DOI in different places — AMS journals
-    sometimes bury it below a long abstract; others put it only in
-    the footer of page 1; a few only show it on the last page.
-
-    Two edge cases the naïve "first regex match wins" version got wrong:
-
-    1. PNAS cover-page footers print
-           https://www.pnas.org/lookup/suppl/doi:10.1073/pnas.
-           2600021123
-       with the article-ID portion wrapped onto the next line. The
-       character class allows a trailing period but not the following
-       newline, so the first match comes back as "10.1073/pnas" — a
-       prefix-only stub that matches no backlog entry. The article's
-       real DOI appears intact later in the same PDF; we skip matches
-       whose suffix is too short or has no digits to land on it.
-
-    2. Some article PDFs cite a deposited dataset/code release (Zenodo,
-       figshare, Copernicus CDS, …) before printing their own DOI. The
-       regex finds the dataset DOI first and we attach the article PDF
-       to nothing. Filter those out by prefix.
-
-    If every candidate is rejected by both filters, fall back to the
-    first raw match so the failure mode at least matches the old code.
-    """
-    try:
-        r = subprocess.run(
-            [PDFTOTEXT, str(pdf_path), '-'],
-            capture_output=True, text=True, timeout=30,
-        )
-    except Exception:
-        return ''
-    if r.returncode != 0:
-        return ''
-    for m in DOI_REGEX.finditer(r.stdout):
+def _pick_doi(text: str) -> str:
+    """Return the first DOI in `text` that survives the dataset-prefix
+    and truncation filters; on no match, return the first raw match
+    (matching the legacy fall-through behavior). Empty on no match at
+    all. Shared by `_doi_from_pdf_metadata` and `_extract_doi`."""
+    for m in DOI_REGEX.finditer(text):
         candidate = m.group(0).rstrip('.,;)')
         prefix, _, suffix = candidate.partition('/')
         if not suffix:
@@ -649,8 +617,72 @@ def _extract_doi(pdf_path: Path) -> str:
         if len(suffix) < 5 or not any(c.isdigit() for c in suffix):
             continue
         return candidate
-    m = DOI_REGEX.search(r.stdout)
+    m = DOI_REGEX.search(text)
     return m.group(0).rstrip('.,;)') if m else ''
+
+
+def _doi_from_pdf_metadata(pdf_path: Path) -> str:
+    """Read the DOI from the PDF's Info dictionary and XMP metadata
+    stream via `pdfinfo`. Returns '' if no plausible DOI is present.
+
+    Most major publishers stamp the DOI into PDF metadata: Nature puts
+    it in the Subject (Info dict) and the XMP `dc:identifier`; Wiley
+    and Springer write it to XMP `prism:doi`; AMS, Copernicus, and AGU
+    put it in the Subject too. Reading this is ~100× faster than
+    pdftotext over the whole document and it survives PDFs whose
+    visible text was rasterized (the case that originally falls
+    through to OCR).
+    """
+    parts: list[str] = []
+    for args in (
+        [PDFINFO, str(pdf_path)],
+        [PDFINFO, '-meta', str(pdf_path)],
+    ):
+        try:
+            r = subprocess.run(args, capture_output=True, text=True,
+                               timeout=15)
+        except Exception:
+            continue
+        if r.returncode == 0 and r.stdout:
+            parts.append(r.stdout)
+    return _pick_doi('\n'.join(parts)) if parts else ''
+
+
+def _extract_doi(pdf_path: Path) -> str:
+    """Return the first plausible article DOI in the PDF. Tries the
+    cheap PDF-metadata path first (Info dict + XMP via pdfinfo); on
+    miss, falls back to pdftotext over the whole document.
+
+    Scanning every page rather than just the front matter is necessary
+    in the fallback because publishers tuck the DOI in different
+    places — AMS journals sometimes bury it below a long abstract;
+    others put it only in the footer of page 1; a few only show it on
+    the last page.
+
+    Two edge cases the naïve "first regex match wins" version got
+    wrong, handled by `_pick_doi`:
+
+    1. PNAS cover-page footers print the DOI with the article-ID
+       portion wrapped onto the next line, so the first regex match
+       comes back as "10.1073/pnas" — a prefix-only stub that matches
+       no backlog entry.
+
+    2. Some article PDFs cite a deposited dataset/code release before
+       printing their own DOI. The regex finds the dataset DOI first
+       and we attach the article PDF to nothing.
+    """
+    if doi := _doi_from_pdf_metadata(pdf_path):
+        return doi
+    try:
+        r = subprocess.run(
+            [PDFTOTEXT, str(pdf_path), '-'],
+            capture_output=True, text=True, timeout=30,
+        )
+    except Exception:
+        return ''
+    if r.returncode != 0:
+        return ''
+    return _pick_doi(r.stdout)
 
 
 def _glean_attach(citekey: str, pdf_path: Path) -> tuple[bool, str]:
