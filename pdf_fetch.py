@@ -47,6 +47,13 @@ class Candidate:
     label: str
     landing_url: str
     pdf_url: str
+    # Annual Reviews (and probably more Atypon journals) refuse to serve
+    # application/pdf to a fetched URL — ctx.request.get on the PDF
+    # endpoint returns 403 even on an institutionally-recognized network,
+    # but a full-page navigation to the same URL triggers a browser
+    # download. Candidates set this flag to route the fetch through
+    # page.goto + page.expect_download instead of ctx.request.get.
+    via_download: bool = False
 
 
 def resolve_ams_landing_url(doi: str) -> Optional[str]:
@@ -98,6 +105,25 @@ def build_candidates(doi: str, publisher_url: str) -> list[Candidate]:
             'wiley-pdf',
             f'https://{host}/doi/{doi}',
             f'https://{host}/doi/pdf/{doi}',
+        ))
+
+    # Annual Reviews / Atypon (10.1146): landing at /doi/<doi>, PDF at
+    # /doi/pdf/<doi>?download=true. The download=true query forces the
+    # Atypon endpoint to serve application/pdf directly instead of the
+    # ePDF HTML wrapper. Paywalled — fetch only succeeds from a network
+    # the publisher recognizes as institutional (e.g. Union from work).
+    if prefix == '10.1146':
+        out.append(Candidate(
+            'annualreviews-pdf-download',
+            f'https://www.annualreviews.org/doi/{doi}',
+            f'https://www.annualreviews.org/doi/pdf/{doi}?download=true',
+            via_download=True,
+        ))
+        out.append(Candidate(
+            'annualreviews-pdf',
+            f'https://www.annualreviews.org/doi/{doi}',
+            f'https://www.annualreviews.org/doi/pdf/{doi}',
+            via_download=True,
         ))
 
     # PNAS (10.1073)
@@ -353,6 +379,8 @@ class PdfFetcher:
             except Exception:
                 pass
             page.wait_for_timeout(landing_wait_ms)
+            if c.via_download:
+                return self._fetch_via_download(page, c.pdf_url, timeout_ms)
             # Use ctx.request so we inherit cookies from the landing load.
             try:
                 r = self._ctx.request.get(c.pdf_url, timeout=timeout_ms)
@@ -374,6 +402,47 @@ class PdfFetcher:
             return body
         finally:
             page.close()
+
+    @staticmethod
+    def _fetch_via_download(page, pdf_url: str,
+                            timeout_ms: int) -> Optional[bytes]:
+        """Trigger a browser-style download by navigating the page to the
+        PDF endpoint. Used for publishers (Annual Reviews) whose PDF
+        endpoint rejects API-style fetches but happily streams the PDF
+        to a navigating page that already holds the landing-page cookies."""
+        try:
+            with page.expect_download(timeout=timeout_ms) as dl_info:
+                try:
+                    page.goto(pdf_url, wait_until='domcontentloaded',
+                              timeout=timeout_ms)
+                except Exception:
+                    # page.goto raises with "Download is starting" the
+                    # moment the response becomes a download — that's
+                    # the success path. Other errors fall through to
+                    # the expect_download timeout below.
+                    pass
+            dl = dl_info.value
+        except Exception:
+            return None
+        tmp_fd, tmp_path = tempfile.mkstemp(prefix='.paper_intake_dl_',
+                                            suffix='.pdf')
+        os.close(tmp_fd)
+        try:
+            dl.save_as(tmp_path)
+            with open(tmp_path, 'rb') as f:
+                body = f.read()
+        except Exception:
+            return None
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
+        if not body[:5].startswith(b'%PDF-'):
+            return None
+        if len(body) < 20_000:
+            return None
+        return body
 
 
 # ---------- filesystem ----------
