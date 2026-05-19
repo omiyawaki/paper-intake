@@ -836,7 +836,9 @@ def _start_state_watcher() -> None:
 
 BACKFILL_TICK_S = 60
 BACKFILL_RETRY_S = 30 * 60   # don't retry the same entry more than once / 30 min
-BACKFILL_PER_RUN_TIMEOUT_S = 600
+BACKFILL_PER_RUN_TIMEOUT_S = 180
+BACKFILL_PDF_TIMEOUT_MS = 20000
+BACKFILL_PDF_LANDING_WAIT_MS = 1000
 
 
 def _backfill_outcome(
@@ -869,6 +871,17 @@ def _mark_backfill_subprocess_failure(entry: dict, detail: str) -> None:
         tried=['backfill-subprocess'],
     )
 
+
+def _backfill_subprocess_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env.setdefault('PAPER_INTAKE_PDF_TIMEOUT_MS', str(BACKFILL_PDF_TIMEOUT_MS))
+    env.setdefault(
+        'PAPER_INTAKE_PDF_LANDING_WAIT_MS',
+        str(BACKFILL_PDF_LANDING_WAIT_MS),
+    )
+    return env
+
+
 def _start_backfill_worker() -> None:
     """Spawn a daemon thread that automatically drains the backlog.
 
@@ -898,6 +911,7 @@ def _start_backfill_worker() -> None:
                 [GLEAN_PYTHON, '-m', 'glean.cli', 'backfill-pdfs',
                  '--citekey', citekey],
                 capture_output=True, text=True,
+                env=_backfill_subprocess_env(),
                 timeout=BACKFILL_PER_RUN_TIMEOUT_S,
             )
         except Exception as e:

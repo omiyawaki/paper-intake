@@ -34,6 +34,9 @@ PDF_STAGING_DIR = os.path.expanduser(
     '~/Library/Caches/paper_intake/pdf-staging'
 )
 
+DEFAULT_PDF_TIMEOUT_MS = 90000
+DEFAULT_LANDING_WAIT_MS = 3000
+
 SAFARI_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
@@ -464,6 +467,25 @@ class PdfFetcher:
         return body
 
 
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def _pdf_timeout_ms() -> int:
+    return _env_int('PAPER_INTAKE_PDF_TIMEOUT_MS', DEFAULT_PDF_TIMEOUT_MS)
+
+
+def _landing_wait_ms() -> int:
+    return _env_int('PAPER_INTAKE_PDF_LANDING_WAIT_MS', DEFAULT_LANDING_WAIT_MS)
+
+
 # ---------- filesystem ----------
 
 _FORBIDDEN = r'/\\:*?"<>|'
@@ -552,15 +574,25 @@ def fetch_pdf(doi: str, publisher_url: str, title: str,
     owned = fetcher is None
     f = fetcher or PdfFetcher()
     tried: list[str] = []
+    timeout_ms = _pdf_timeout_ms()
+    landing_wait_ms = _landing_wait_ms()
     try:
         for c in candidates:
             tried.append(c.label)
-            body = f.try_candidate(c)
+            body = f.try_candidate(
+                c,
+                landing_wait_ms=landing_wait_ms,
+                timeout_ms=timeout_ms,
+            )
             if not body:
                 # One retry after a short pause — many CDN failures clear
                 # within a few seconds (rate-limit windows, WAF cookies).
                 time.sleep(3)
-                body = f.try_candidate(c)
+                body = f.try_candidate(
+                    c,
+                    landing_wait_ms=landing_wait_ms,
+                    timeout_ms=timeout_ms,
+                )
             if body:
                 name = save_to_attachments(body, title, dir_path=dir_path)
                 return FetchResult(name, c.label, tried)
