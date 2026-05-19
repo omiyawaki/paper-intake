@@ -1,6 +1,10 @@
+import json
 import sqlite3
+import threading
+import urllib.request
 
 import pdf_backlog
+import pdf_backlog_server
 
 
 def _create_index(path):
@@ -184,3 +188,45 @@ def test_list_entries_tag_filter_excludes_other_projects(monkeypatch, tmp_path):
     assert [entry["citekey"] for entry in pdf_backlog.list_entries(tag="p011")] == [
         "ProjectPaper2026"
     ]
+
+
+def test_api_backlog_count_matches_entry_snapshot(monkeypatch):
+    captured_tags = []
+    entries = [
+        {"citekey": "One2026", "doi": "10.1000/one", "title": "One"},
+        {"citekey": "Two2026", "doi": "10.1000/two", "title": "Two"},
+    ]
+
+    def list_entries(*, tag=None):
+        captured_tags.append(tag)
+        return entries
+
+    def count_should_not_be_called(*_, **__):
+        raise AssertionError("api response should count its entry snapshot")
+
+    monkeypatch.setattr(pdf_backlog_server.pdf_backlog, "reconcile", lambda: None)
+    monkeypatch.setattr(pdf_backlog_server.pdf_backlog, "list_entries", list_entries)
+    monkeypatch.setattr(pdf_backlog_server.pdf_backlog, "count", count_should_not_be_called)
+
+    httpd = pdf_backlog_server.ThreadedServer(
+        ("127.0.0.1", 0),
+        pdf_backlog_server.Handler,
+    )
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = httpd.server_address[1]
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/api/backlog?tag=p011",
+            timeout=5,
+        ) as response:
+            payload = json.load(response)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    assert payload["count"] == 2
+    assert payload["entries"] == entries
+    assert payload["scope"] == "tag"
+    assert payload["tag"] == "p011"
+    assert captured_tags == ["p011"]

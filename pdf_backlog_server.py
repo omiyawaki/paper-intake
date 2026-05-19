@@ -1040,9 +1040,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 sys.stderr.flush()
             qs = _parse_qs(parsed.query)
             tag = (qs.get('tag', ['']) or [''])[0].strip() or None
+            entries = pdf_backlog.list_entries(tag=tag)
             self._json(200, {
-                'count': pdf_backlog.count(tag=tag),
-                'entries': pdf_backlog.list_entries(tag=tag),
+                'count': len(entries),
+                'entries': entries,
                 'scope': 'tag' if tag else 'global',
                 'tag': tag or '',
             })
