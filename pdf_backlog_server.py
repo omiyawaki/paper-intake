@@ -38,6 +38,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import parse_qs as _parse_qs, urlparse as _urlparse
 
 sys.path.insert(0, str(Path(__file__).parent))
 import pdf_backlog
@@ -495,7 +496,7 @@ def render_page() -> str:
             '<div style="margin-top:24px;">'
             '<span class="pill-ok">✓ 0</span>'
             '<span class="t-muted" style="margin-left:10px;">'
-            'Backlog is empty. paper_intake has fetched every PDF it added.'
+            'Backlog is empty. Every indexed Glean record has a readable PDF.'
             '</span></div>'
         )
     else:
@@ -538,8 +539,8 @@ def render_page() -> str:
   </div>
   {body_inner}
   <div class="t-muted" style="margin-top:40px;font-size:11px;">
-    Data source: <span class="mono">~/tools/paper_intake/pdf_backlog.json</span>.
-    Page reloads from disk on every request. Reconciled against glean on every digest run.
+    Data source: glean index plus <span class="mono">~/tools/paper_intake/pdf_backlog.json</span>.
+    Page reloads from disk on every request. Reconciled against readable local PDF files.
   </div>
 </div>
 <script>{DROP_JS}</script>
@@ -814,14 +815,14 @@ def _start_state_watcher() -> None:
 
 # ---------- background backfill ----------
 #
-# The backlog is supposed to drain itself: whenever a new entry lands in
-# pdf_backlog.json (either from the email-fed worker or from an /attach
-# upload that failed to match), we should automatically try to fetch a
-# Version-of-Record PDF for it. That work belongs on the always-on home
-# backend, not on whichever Mac happens to have the Glean app open. The
-# loop below polls the backlog every BACKFILL_TICK_S, picks up any DOI-
-# bearing entry that hasn't been retried in the last BACKFILL_RETRY_S
-# seconds, and runs `glean backfill-pdfs --citekey <ck>` as a subprocess.
+# The backlog is supposed to drain itself: records synthesized from the
+# glean index and durable entries in pdf_backlog.json both get a chance
+# at automated Version-of-Record PDF fetches. That work belongs on the
+# always-on home backend, not on whichever Mac happens to have the
+# Glean app open. The loop below polls the backlog every
+# BACKFILL_TICK_S, picks up any DOI-bearing entry that hasn't been
+# retried in the last BACKFILL_RETRY_S seconds, and runs
+# `glean backfill-pdfs --citekey <ck>` as a subprocess.
 # Single-threaded, so Playwright (sync API, not thread-safe) only ever
 # has one Chromium context alive at a time. Successful attaches drop
 # the entry out of the backlog via pdf_backlog.remove(); failed attempts
@@ -885,9 +886,9 @@ def _start_backfill_worker() -> None:
         time.sleep(15)
         while True:
             try:
-                data = pdf_backlog._load()
+                data = pdf_backlog.list_entries()
                 now = time.time()
-                for entry in data.values():
+                for entry in data:
                     citekey = entry.get('citekey') or ''
                     doi = entry.get('doi') or ''
                     if not citekey or not doi:
@@ -1008,7 +1009,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             _sse_unsubscribe(q)
 
     def do_GET(self):
-        if self.path in ('/', '/index.html', '/pdf-backlog', '/pdf-backlog/'):
+        parsed = _urlparse(self.path)
+        path = parsed.path
+        if path in ('/', '/index.html', '/pdf-backlog', '/pdf-backlog/'):
             body = render_page().encode('utf-8')
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
@@ -1016,11 +1019,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-        elif self.path == '/health':
+        elif path == '/health':
             self._json(200, {'ok': True, 'count': pdf_backlog.count()})
-        elif self.path == '/events':
+        elif path == '/events':
             self._sse_stream()
-        elif self.path == '/api/backlog':
+        elif path == '/api/backlog':
             # Read-only JSON feed consumed by the mb-side local UI server.
             # Tailnet-only; no auth. Kept cheap (a few KB) so the mb page
             # can poll every 10s without thinking about caching.
@@ -1035,17 +1038,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except Exception as e:
                 sys.stderr.write(f'WARN: backlog reconcile failed: {e}\n')
                 sys.stderr.flush()
+            qs = _parse_qs(parsed.query)
+            tag = (qs.get('tag', ['']) or [''])[0].strip() or None
             self._json(200, {
-                'count': pdf_backlog.count(),
-                'entries': pdf_backlog.list_entries(),
+                'count': pdf_backlog.count(tag=tag),
+                'entries': pdf_backlog.list_entries(tag=tag),
+                'scope': 'tag' if tag else 'global',
+                'tag': tag or '',
             })
-        elif self.path == '/api/author-proposals':
+        elif path == '/api/author-proposals':
             try:
                 items = author_proposals.pending()
             except Exception as e:
                 return self._json(500, {'error': f'compute failed: {e}'})
             self._json(200, {'count': len(items), 'entries': items})
-        elif self.path == '/api/review-queue':
+        elif path == '/api/review-queue':
             # The "maybes" the worker queued for manual decision. mb's
             # backlog page renders these above the PDF backlog with
             # Add / Skip buttons.
@@ -1055,13 +1062,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except Exception as e:
                 return self._json(500, {'error': f'parse failed: {e}'})
             self._json(200, {'count': len(entries), 'entries': entries})
-        elif self.path.startswith('/api/intake-status'):
+        elif path == '/api/intake-status':
             # Lightweight per-file status probe. mb's UI polls this every
             # few seconds after a drop so the user sees real phase
             # transitions ("syncing", "processing", "attached") instead
             # of the static "will attach in ~1 min" we used to ship.
-            from urllib.parse import urlparse as _urlparse, parse_qs as _qs
-            qs = _qs(_urlparse(self.path).query)
+            qs = _parse_qs(parsed.query)
             fn = (qs.get('filename', ['']) or [''])[0]
             if not fn:
                 return self._json(400, {'error': 'missing filename'})

@@ -1,9 +1,11 @@
-"""Persistent backlog of papers whose records exist in glean but whose
-PDFs paper_intake was unable to fetch automatically.
+"""PDF backlog for glean records that still need readable local PDFs.
 
-Populated by worker.py / custom_poller.py when a paper is added but no
-attachment is recorded in glean. Reconciled against glean's SQLite
-index on every digest run, so manually-attached PDFs drop off the list.
+The durable JSON file tracks paper_intake fetch attempts. The served
+backlog also synthesizes records from glean's SQLite index when no
+attachment points to a readable file under the glean library, so older
+records and broken attachment metadata are visible too. Reconciled
+against glean on every digest run, so manually-attached PDFs drop off
+the list.
 
 Surfaced via:
   - a count + link in the daily digest email
@@ -25,6 +27,17 @@ GLEAN_INDEX = Path(os.environ.get(
     'GLEAN_INDEX',
     str(Path.home() / 'Library' / 'Caches' / 'glean' / 'index.sqlite'),
 )).expanduser()
+
+GLEAN_LIBRARY = Path(os.environ.get(
+    'GLEAN_LIBRARY',
+    str(Path.home() / 'Documents' / 'glean'),
+)).expanduser()
+
+MISSING_PDF = 'missing_pdf'
+AUTOMATED_FETCH_PENDING = 'automated_fetch_pending'
+AUTOMATED_FETCH_FAILED = 'automated_fetch_failed'
+MANUAL_RETRIEVAL_NEEDED = 'manual_retrieval_needed'
+ATTACHMENT_FILE_MISSING = 'attachment_file_missing'
 
 
 def _now() -> str:
@@ -71,6 +84,135 @@ def add(doi: str, *, title: str = '', citekey: str = '',
     _save(data)
 
 
+def _entry_key(doi: str = '', citekey: str = '') -> str:
+    if doi:
+        return doi.lower()
+    if citekey:
+        return f"citekey:{citekey.lower()}"
+    return ''
+
+
+def _normalize_timestamp(value: str) -> str:
+    if not value:
+        return '1970-01-01T00:00:00Z'
+    if 'T' in value:
+        return value
+    if len(value) == 10 and value[4] == '-' and value[7] == '-':
+        return f'{value}T00:00:00Z'
+    return value
+
+
+def _attachment_path(path: str) -> Path:
+    p = Path(path).expanduser()
+    return p if p.is_absolute() else GLEAN_LIBRARY / p
+
+
+def _is_readable_library_file(path: str) -> bool:
+    if not path:
+        return False
+    try:
+        library = GLEAN_LIBRARY.resolve(strict=False)
+        full = _attachment_path(path).resolve(strict=False)
+    except OSError:
+        return False
+    if full != library and library not in full.parents:
+        return False
+    return full.is_file() and os.access(full, os.R_OK)
+
+
+def _state_for_stored_entry(entry: dict) -> str:
+    if entry.get('tried'):
+        return AUTOMATED_FETCH_FAILED
+    if entry.get('last_attempt_at'):
+        return AUTOMATED_FETCH_PENDING
+    return MANUAL_RETRIEVAL_NEEDED
+
+
+def _normalize_stored_entry(entry: dict) -> dict:
+    normalized = dict(entry)
+    normalized.setdefault('doi', '')
+    normalized.setdefault('title', '')
+    normalized.setdefault('citekey', '')
+    normalized.setdefault('tried', [])
+    normalized['added_at'] = _normalize_timestamp(
+        normalized.get('added_at') or _now()
+    )
+    normalized.setdefault('last_attempt_at', None)
+    normalized.setdefault('state', _state_for_stored_entry(normalized))
+    normalized.setdefault('source', 'paper_intake')
+    return normalized
+
+
+def _missing_entries_from_index(tag: Optional[str] = None) -> dict[str, dict]:
+    """Return indexed glean records with no readable attachment file."""
+    if not GLEAN_INDEX.exists():
+        return {}
+    q = (
+        'SELECT r.citekey, COALESCE(r.doi, \'\'), COALESCE(r.title, \'\'), '
+        'COALESCE(r.added_at, \'\'), a.path '
+        'FROM records r '
+        'LEFT JOIN attachments a ON a.citekey = r.citekey '
+        'WHERE (? IS NULL OR EXISTS ('
+        '  SELECT 1 FROM tags t '
+        '  WHERE t.citekey = r.citekey AND lower(t.tag) = lower(?)'
+        ')) '
+        'ORDER BY r.added_at, r.citekey, a.path'
+    )
+    grouped: dict[str, dict] = {}
+    try:
+        with sqlite3.connect(f'file:{GLEAN_INDEX}?mode=ro', uri=True) as c:
+            rows = c.execute(q, (tag, tag))
+            for citekey, doi, title, added_at, path in rows:
+                item = grouped.setdefault(citekey, {
+                    'citekey': citekey or '',
+                    'doi': doi or '',
+                    'title': title or '',
+                    'added_at': added_at or '',
+                    'paths': [],
+                })
+                if path:
+                    item['paths'].append(path)
+    except sqlite3.Error:
+        return {}
+
+    entries: dict[str, dict] = {}
+    for item in grouped.values():
+        paths = item['paths']
+        if any(_is_readable_library_file(path) for path in paths):
+            continue
+        state = ATTACHMENT_FILE_MISSING if paths else MISSING_PDF
+        entry = {
+            'doi': item['doi'],
+            'title': item['title'],
+            'citekey': item['citekey'],
+            'tried': [],
+            'added_at': _normalize_timestamp(item['added_at']),
+            'last_attempt_at': None,
+            'state': state,
+            'source': 'glean',
+        }
+        if paths:
+            entry['missing_attachment_paths'] = paths
+        key = _entry_key(item['doi'], item['citekey'])
+        if key:
+            entries[key] = entry
+    return entries
+
+
+def _merge_stored_entry(indexed: dict, stored: dict) -> dict:
+    merged = dict(indexed)
+    stored = _normalize_stored_entry(stored)
+    for field in ('doi', 'title', 'citekey'):
+        if not merged.get(field) and stored.get(field):
+            merged[field] = stored[field]
+    merged['tried'] = stored.get('tried') or []
+    merged['added_at'] = stored.get('added_at') or merged.get('added_at')
+    merged['last_attempt_at'] = stored.get('last_attempt_at')
+    merged['state'] = _state_for_stored_entry(stored)
+    merged['source'] = 'paper_intake'
+    return merged
+
+
 def remove(identifier: str) -> bool:
     if not identifier:
         return False
@@ -97,13 +239,31 @@ def remove(identifier: str) -> bool:
     return False
 
 
-def list_entries() -> list[dict]:
-    """Return backlog entries sorted oldest-first."""
-    return sorted(_load().values(), key=lambda e: e.get('added_at', ''))
+def list_entries(tag: Optional[str] = None) -> list[dict]:
+    """Return backlog entries sorted oldest-first.
+
+    Includes durable paper_intake fetch attempts plus indexed glean
+    records that are missing a readable local attachment. A tag filter
+    applies only to records known in the glean index.
+    """
+    indexed = _missing_entries_from_index(tag)
+    merged = dict(indexed)
+    for entry in _load().values():
+        key = _entry_key(entry.get('doi') or '', entry.get('citekey') or '')
+        if not key:
+            continue
+        if key in indexed:
+            merged[key] = _merge_stored_entry(indexed[key], entry)
+        elif tag is None:
+            merged[key] = _normalize_stored_entry(entry)
+    return sorted(
+        merged.values(),
+        key=lambda e: (e.get('added_at', ''), e.get('citekey', ''), e.get('doi', '')),
+    )
 
 
-def count() -> int:
-    return len(_load())
+def count(tag: Optional[str] = None) -> int:
+    return len(list_entries(tag=tag))
 
 
 def citekey_for_doi(doi: str) -> str:
@@ -123,38 +283,44 @@ def citekey_for_doi(doi: str) -> str:
         return ''
 
 
-def _attachment_dois() -> set[str]:
-    """DOIs (lowercased) of glean records that have at least one
-    attachment. Empty set if the index is missing."""
+def _readable_pdf_dois() -> set[str]:
+    """DOIs (lowercased) of glean records with a readable attachment."""
     if not GLEAN_INDEX.exists():
         return set()
     q = (
-        'SELECT DISTINCT lower(r.doi) FROM attachments a '
+        'SELECT r.doi, a.path FROM attachments a '
         'JOIN records r ON a.citekey = r.citekey '
         'WHERE r.doi IS NOT NULL'
     )
     try:
         with sqlite3.connect(f'file:{GLEAN_INDEX}?mode=ro', uri=True) as c:
-            return {row[0] for row in c.execute(q) if row[0]}
+            return {
+                doi.lower()
+                for doi, path in c.execute(q)
+                if doi and _is_readable_library_file(path)
+            }
     except sqlite3.Error:
         return set()
 
 
-def _attachment_citekeys() -> set[str]:
-    """Citekeys of glean records that have at least one attachment.
-    Empty set if the index is missing."""
+def _readable_pdf_citekeys() -> set[str]:
+    """Citekeys of glean records with a readable attachment."""
     if not GLEAN_INDEX.exists():
         return set()
-    q = 'SELECT DISTINCT citekey FROM attachments'
+    q = 'SELECT citekey, path FROM attachments'
     try:
         with sqlite3.connect(f'file:{GLEAN_INDEX}?mode=ro', uri=True) as c:
-            return {row[0].lower() for row in c.execute(q) if row[0]}
+            return {
+                citekey.lower()
+                for citekey, path in c.execute(q)
+                if citekey and _is_readable_library_file(path)
+            }
     except sqlite3.Error:
         return set()
 
 
 def reconcile() -> int:
-    """Drop entries whose DOI or citekey now has an attachment in glean.
+    """Drop entries whose DOI or citekey now has a readable PDF in glean.
 
     Returns the number removed. Run this on every digest so manually-
     attached PDFs fall off the list without needing explicit hooks.
@@ -162,8 +328,8 @@ def reconcile() -> int:
     data = _load()
     if not data:
         return 0
-    have_pdf = _attachment_dois()
-    have_pdf_citekeys = _attachment_citekeys()
+    have_pdf = _readable_pdf_dois()
+    have_pdf_citekeys = _readable_pdf_citekeys()
     removed = 0
     for key, entry in list(data.items()):
         citekey = (entry.get('citekey') or '').lower()

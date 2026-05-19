@@ -3,9 +3,33 @@ import sqlite3
 import pdf_backlog
 
 
+def _create_index(path):
+    with sqlite3.connect(path) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE records (
+              citekey TEXT PRIMARY KEY,
+              doi TEXT,
+              title TEXT,
+              added_at TEXT
+            );
+            CREATE TABLE tags (
+              citekey TEXT,
+              tag TEXT
+            );
+            CREATE TABLE attachments (
+              citekey TEXT,
+              kind TEXT,
+              path TEXT
+            );
+            """
+        )
+
+
 def test_add_accepts_citekey_when_doi_is_missing(monkeypatch, tmp_path):
     backlog = tmp_path / "pdf_backlog.json"
     monkeypatch.setattr(pdf_backlog, "BACKLOG_PATH", backlog)
+    monkeypatch.setattr(pdf_backlog, "GLEAN_INDEX", tmp_path / "missing-index.sqlite")
 
     pdf_backlog.add(
         "",
@@ -26,28 +50,137 @@ def test_add_accepts_citekey_when_doi_is_missing(monkeypatch, tmp_path):
 def test_reconcile_removes_citekey_entries_with_attachments(monkeypatch, tmp_path):
     backlog = tmp_path / "pdf_backlog.json"
     index = tmp_path / "index.sqlite"
+    library = tmp_path / "glean"
+    attachment = library / "attachments" / "list.pdf"
+    attachment.parent.mkdir(parents=True)
+    attachment.write_bytes(b"%PDF-1.4\n")
     monkeypatch.setattr(pdf_backlog, "BACKLOG_PATH", backlog)
     monkeypatch.setattr(pdf_backlog, "GLEAN_INDEX", index)
+    monkeypatch.setattr(pdf_backlog, "GLEAN_LIBRARY", library)
 
+    _create_index(index)
     with sqlite3.connect(index) as conn:
-        conn.executescript(
-            """
-            CREATE TABLE records (
-              citekey TEXT PRIMARY KEY,
-              doi TEXT
-            );
-            CREATE TABLE attachments (
-              citekey TEXT,
-              kind TEXT,
-              path TEXT
-            );
-            INSERT INTO records (citekey, doi) VALUES ('List1949Smithsonian', NULL);
-            INSERT INTO attachments (citekey, kind, path)
-              VALUES ('List1949Smithsonian', 'main', 'attachments/list.pdf');
-            """
+        conn.execute(
+            "INSERT INTO records (citekey, doi, title, added_at) VALUES (?, ?, ?, ?)",
+            ("List1949Smithsonian", None, "Tables", "2026-05-01"),
+        )
+        conn.execute(
+            "INSERT INTO attachments (citekey, kind, path) VALUES (?, ?, ?)",
+            ("List1949Smithsonian", "main", "attachments/list.pdf"),
         )
 
     pdf_backlog.add("", title="Tables", citekey="List1949Smithsonian")
 
     assert pdf_backlog.reconcile() == 1
     assert pdf_backlog.count() == 0
+
+
+def test_list_entries_includes_records_without_readable_pdfs(monkeypatch, tmp_path):
+    backlog = tmp_path / "pdf_backlog.json"
+    index = tmp_path / "index.sqlite"
+    library = tmp_path / "glean"
+    existing = library / "attachments" / "existing.pdf"
+    existing.parent.mkdir(parents=True)
+    existing.write_bytes(b"%PDF-1.4\n")
+    monkeypatch.setattr(pdf_backlog, "BACKLOG_PATH", backlog)
+    monkeypatch.setattr(pdf_backlog, "GLEAN_INDEX", index)
+    monkeypatch.setattr(pdf_backlog, "GLEAN_LIBRARY", library)
+
+    _create_index(index)
+    with sqlite3.connect(index) as conn:
+        conn.executemany(
+            "INSERT INTO records (citekey, doi, title, added_at) VALUES (?, ?, ?, ?)",
+            [
+                ("NoAttachment2026", "10.1000/no", "No attachment", "2026-05-01"),
+                ("BrokenAttachment2026", "10.1000/broken", "Broken attachment", "2026-05-02"),
+                ("HasAttachment2026", "10.1000/has", "Has attachment", "2026-05-03"),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO tags (citekey, tag) VALUES (?, ?)",
+            [
+                ("NoAttachment2026", "p011"),
+                ("BrokenAttachment2026", "p011"),
+                ("HasAttachment2026", "p011"),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO attachments (citekey, kind, path) VALUES (?, ?, ?)",
+            [
+                ("BrokenAttachment2026", "main", "attachments/missing.pdf"),
+                ("HasAttachment2026", "main", "attachments/existing.pdf"),
+            ],
+        )
+
+    entries = pdf_backlog.list_entries(tag="p011")
+
+    assert [entry["citekey"] for entry in entries] == [
+        "NoAttachment2026",
+        "BrokenAttachment2026",
+    ]
+    assert entries[0]["state"] == "missing_pdf"
+    assert entries[0]["source"] == "glean"
+    assert entries[1]["state"] == "attachment_file_missing"
+    assert entries[1]["missing_attachment_paths"] == ["attachments/missing.pdf"]
+    assert pdf_backlog.count(tag="p011") == 2
+
+
+def test_list_entries_merges_failed_attempts_with_missing_records(monkeypatch, tmp_path):
+    backlog = tmp_path / "pdf_backlog.json"
+    index = tmp_path / "index.sqlite"
+    library = tmp_path / "glean"
+    monkeypatch.setattr(pdf_backlog, "BACKLOG_PATH", backlog)
+    monkeypatch.setattr(pdf_backlog, "GLEAN_INDEX", index)
+    monkeypatch.setattr(pdf_backlog, "GLEAN_LIBRARY", library)
+
+    _create_index(index)
+    with sqlite3.connect(index) as conn:
+        conn.execute(
+            "INSERT INTO records (citekey, doi, title, added_at) VALUES (?, ?, ?, ?)",
+            ("FailedFetch2026", "10.1000/fail", "Failed fetch", "2026-05-01"),
+        )
+
+    pdf_backlog.add(
+        "10.1000/fail",
+        title="Failed fetch",
+        citekey="FailedFetch2026",
+        tried=["publisher"],
+    )
+
+    entries = pdf_backlog.list_entries()
+
+    assert len(entries) == 1
+    assert entries[0]["citekey"] == "FailedFetch2026"
+    assert entries[0]["tried"] == ["publisher"]
+    assert entries[0]["state"] == "automated_fetch_failed"
+    assert entries[0]["source"] == "paper_intake"
+
+
+def test_list_entries_tag_filter_excludes_other_projects(monkeypatch, tmp_path):
+    backlog = tmp_path / "pdf_backlog.json"
+    index = tmp_path / "index.sqlite"
+    library = tmp_path / "glean"
+    monkeypatch.setattr(pdf_backlog, "BACKLOG_PATH", backlog)
+    monkeypatch.setattr(pdf_backlog, "GLEAN_INDEX", index)
+    monkeypatch.setattr(pdf_backlog, "GLEAN_LIBRARY", library)
+
+    _create_index(index)
+    with sqlite3.connect(index) as conn:
+        conn.executemany(
+            "INSERT INTO records (citekey, doi, title, added_at) VALUES (?, ?, ?, ?)",
+            [
+                ("ProjectPaper2026", "10.1000/p011", "Project paper", "2026-05-01"),
+                ("OtherPaper2026", "10.1000/other", "Other paper", "2026-05-02"),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO tags (citekey, tag) VALUES (?, ?)",
+            [
+                ("ProjectPaper2026", "p011"),
+                ("OtherPaper2026", "p012"),
+            ],
+        )
+
+    assert [entry["citekey"] for entry in pdf_backlog.list_entries(tag="p011")] == [
+        "ProjectPaper2026"
+    ]
