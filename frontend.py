@@ -56,8 +56,8 @@ MM_API_URL = f'{MM_BASE}/api/backlog'
 MM_HEALTH_URL = f'{MM_BASE}/health'
 MM_FETCH_TIMEOUT_S = 4
 # worker.py --add can take a while (CrossRef + DOI resolution + PDF fetch).
-# Allow much longer for the review/add proxy specifically.
-MM_REVIEW_ADD_TIMEOUT_S = 150
+# Allow the home-side worker window plus a small proxy/client buffer.
+MM_REVIEW_ADD_TIMEOUT_S = 660
 
 _last_upstream: dict = {'fetched_at': 0.0, 'data': None, 'error': None}
 

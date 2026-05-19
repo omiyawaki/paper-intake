@@ -46,6 +46,7 @@ import decisions as decisions_log
 import author_proposals
 
 WORKER_PY = str(Path(__file__).parent / 'worker.py')
+REVIEW_ADD_WORKER_TIMEOUT_S = 600
 
 
 def _entry_for_doi(doi: str) -> dict:
@@ -946,6 +947,18 @@ def _remember_operation_response(
         _OPERATION_RESPONSE_CACHE[operation_id] = (status, dict(body))
 
 
+def _review_add_worker_timeout_body(
+    doi: str,
+    timeout_seconds: int = REVIEW_ADD_WORKER_TIMEOUT_S,
+) -> dict:
+    return {
+        'ok': False,
+        'error': 'worker_timeout',
+        'detail': f'Adding {doi} timed out after {timeout_seconds} seconds',
+        'timeout_seconds': timeout_seconds,
+    }
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
 
     def _json(self, status: int, body: dict) -> None:
@@ -1129,8 +1142,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             r = subprocess.run(
                 ['/usr/bin/python3', WORKER_PY, '--add', doi],
-                capture_output=True, text=True, timeout=120,
+                capture_output=True, text=True,
+                timeout=REVIEW_ADD_WORKER_TIMEOUT_S,
             )
+        except subprocess.TimeoutExpired:
+            return _review_add_worker_timeout_body(doi)
         except Exception as e:
             return {'ok': False, 'error': 'worker exec failed', 'detail': str(e)}
         if r.returncode != 0:
