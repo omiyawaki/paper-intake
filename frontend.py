@@ -36,6 +36,7 @@ import os
 import re
 import socketserver
 import sys
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1147,9 +1148,60 @@ def _atomic_write(dest: Path, data: bytes) -> None:
 
 # ---------- HTTP ----------
 
+OPERATION_ID_HEADER = 'X-Glean-Operation-ID'
+_OPERATION_RESPONSE_CACHE: dict[str, tuple[int, dict]] = {}
+_OPERATION_CACHE_LOCK = threading.Lock()
+
+
+def _proxy_headers(source_headers) -> dict:
+    headers = {
+        'Content-Type': source_headers.get(
+            'Content-Type',
+            'application/x-www-form-urlencoded',
+        ),
+    }
+    operation_id = source_headers.get(OPERATION_ID_HEADER)
+    if operation_id:
+        headers[OPERATION_ID_HEADER] = operation_id
+    return headers
+
+
+def _with_operation_ack(body: dict, operation_id: str | None) -> dict:
+    result = dict(body)
+    if operation_id:
+        result['operation_id'] = operation_id
+        result['operation_status'] = 'acknowledged'
+    return result
+
+
+def _cached_operation_response(operation_id: str | None) -> tuple[int, dict] | None:
+    if not operation_id:
+        return None
+    with _OPERATION_CACHE_LOCK:
+        cached = _OPERATION_RESPONSE_CACHE.get(operation_id)
+    if cached is None:
+        return None
+    status, body = cached
+    return status, dict(body)
+
+
+def _remember_operation_response(
+    operation_id: str | None,
+    status: int,
+    body: dict,
+) -> None:
+    if not operation_id or status >= 500:
+        return
+    with _OPERATION_CACHE_LOCK:
+        _OPERATION_RESPONSE_CACHE[operation_id] = (status, dict(body))
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
 
     def _json(self, status: int, body: dict) -> None:
+        operation_id = self.headers.get(OPERATION_ID_HEADER)
+        body = _with_operation_ack(body, operation_id)
+        _remember_operation_response(operation_id, status, body)
         payload = json.dumps(body).encode('utf-8')
         self.send_response(status)
         self.send_header('Content-Type', 'application/json')
@@ -1244,6 +1296,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
 
     def do_POST(self):
+        cached = _cached_operation_response(self.headers.get(OPERATION_ID_HEADER))
+        if cached is not None:
+            return self._json(cached[0], cached[1])
         # Proxy review-queue + author actions to mm. The Add path may
         # take tens of seconds (CrossRef + PDF fetch); the others are
         # instant. One unified proxy block handles all four.
@@ -1261,9 +1316,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 req = urllib.request.Request(
                     f'{MM_BASE}{self.path}',
                     data=body, method='POST',
-                    headers={'Content-Type':
-                             self.headers.get('Content-Type',
-                                              'application/x-www-form-urlencoded')},
+                    headers=_proxy_headers(self.headers),
                 )
                 with urllib.request.urlopen(req, timeout=timeout) as r:
                     payload = r.read()

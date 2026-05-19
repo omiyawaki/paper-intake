@@ -911,9 +911,47 @@ def _start_backfill_worker() -> None:
 
 # ---------- HTTP ----------
 
+OPERATION_ID_HEADER = 'X-Glean-Operation-ID'
+_OPERATION_RESPONSE_CACHE: dict[str, tuple[int, dict]] = {}
+_OPERATION_CACHE_LOCK = threading.Lock()
+
+
+def _with_operation_ack(body: dict, operation_id: str | None) -> dict:
+    result = dict(body)
+    if operation_id:
+        result['operation_id'] = operation_id
+        result['operation_status'] = 'acknowledged'
+    return result
+
+
+def _cached_operation_response(operation_id: str | None) -> tuple[int, dict] | None:
+    if not operation_id:
+        return None
+    with _OPERATION_CACHE_LOCK:
+        cached = _OPERATION_RESPONSE_CACHE.get(operation_id)
+    if cached is None:
+        return None
+    status, body = cached
+    return status, dict(body)
+
+
+def _remember_operation_response(
+    operation_id: str | None,
+    status: int,
+    body: dict,
+) -> None:
+    if not operation_id or status >= 500:
+        return
+    with _OPERATION_CACHE_LOCK:
+        _OPERATION_RESPONSE_CACHE[operation_id] = (status, dict(body))
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
 
     def _json(self, status: int, body: dict) -> None:
+        operation_id = self.headers.get(OPERATION_ID_HEADER)
+        body = _with_operation_ack(body, operation_id)
+        _remember_operation_response(operation_id, status, body)
         payload = json.dumps(body).encode('utf-8')
         self.send_response(status)
         self.send_header('Content-Type', 'application/json')
@@ -1132,6 +1170,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         }
 
     def do_POST(self):
+        cached = _cached_operation_response(self.headers.get(OPERATION_ID_HEADER))
+        if cached is not None:
+            return self._json(cached[0], cached[1])
         if self.path == '/api/review/add':
             form = self._read_body_form()
             return self._json(200, self._review_action_add(form.get('doi', '')))

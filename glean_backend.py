@@ -20,15 +20,23 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 from pathlib import Path
 from typing import Optional
 
 
-# Pin to glean's Python so we don't depend on whatever version paper_intake runs under.
-GLEAN_PYTHON = os.environ.get(
-    "GLEAN_PYTHON",
-    str(Path.home() / "tools" / "glean" / ".venv" / "bin" / "python"),
-)
+def _default_glean_python() -> str:
+    candidates = [
+        Path.home() / "tools" / "glean" / ".venv" / "bin" / "python",
+        Path.home() / "mamba" / "envs" / "tools" / "bin" / "python",
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return str(candidate)
+    return sys.executable
+
+
+GLEAN_PYTHON = os.environ.get("GLEAN_PYTHON", _default_glean_python())
 GLEAN_LIBRARY = Path(os.environ.get(
     "GLEAN_LIBRARY", str(Path.home() / "Documents" / "glean"),
 )).expanduser()
