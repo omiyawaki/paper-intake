@@ -838,6 +838,37 @@ BACKFILL_TICK_S = 60
 BACKFILL_RETRY_S = 30 * 60   # don't retry the same entry more than once / 30 min
 BACKFILL_PER_RUN_TIMEOUT_S = 600
 
+
+def _backfill_outcome(
+    citekey: str,
+    returncode: int,
+    stdout: str,
+    stderr: str,
+) -> tuple[str, str]:
+    """Summarize one `glean backfill-pdfs --citekey` subprocess."""
+    outcome = 'unknown'
+    for line in stdout.splitlines():
+        if line.startswith(('attached\t', 'queued\t', 'failed\t', 'skipped\t')):
+            outcome = line.split('\t', 1)[0]
+    if returncode != 0:
+        detail = (stderr or stdout or '').strip().splitlines()
+        first_line = detail[0] if detail else 'no subprocess output'
+        return 'failed', f'rc={returncode} {first_line}'
+    return outcome, (stdout or '').strip()
+
+
+def _mark_backfill_subprocess_failure(entry: dict, detail: str) -> None:
+    doi = entry.get('doi') or ''
+    citekey = entry.get('citekey') or ''
+    if not doi and not citekey:
+        return
+    pdf_backlog.add(
+        doi,
+        title=entry.get('title') or '',
+        citekey=citekey,
+        tried=['backfill-subprocess'],
+    )
+
 def _start_backfill_worker() -> None:
     """Spawn a daemon thread that automatically drains the backlog.
 
@@ -860,7 +891,8 @@ def _start_backfill_worker() -> None:
         except Exception:
             return 0.0
 
-    def _run_one(citekey: str) -> None:
+    def _run_one(entry: dict) -> None:
+        citekey = entry.get('citekey') or ''
         try:
             r = subprocess.run(
                 [GLEAN_PYTHON, '-m', 'glean.cli', 'backfill-pdfs',
@@ -869,16 +901,25 @@ def _start_backfill_worker() -> None:
                 timeout=BACKFILL_PER_RUN_TIMEOUT_S,
             )
         except Exception as e:
-            print(f'[backfill] {citekey}: subprocess error: {e}', flush=True)
+            detail = f'subprocess error: {e}'
+            _mark_backfill_subprocess_failure(entry, detail)
+            print(f'[backfill] {citekey}: failed ({detail})', flush=True)
             return
         out = (r.stdout or '').strip()
-        outcome = 'unknown'
-        for line in out.splitlines():
-            if line.startswith(('attached\t', 'queued\t', 'failed\t', 'skipped\t')):
-                outcome = line.split('\t', 1)[0]
-        print(f'[backfill] {citekey}: {outcome}', flush=True)
+        outcome, detail = _backfill_outcome(
+            citekey,
+            r.returncode,
+            r.stdout or '',
+            r.stderr or '',
+        )
+        if r.returncode != 0:
+            _mark_backfill_subprocess_failure(entry, detail)
+        suffix = f' ({detail})' if r.returncode != 0 else ''
+        print(f'[backfill] {citekey}: {outcome}{suffix}', flush=True)
         if verbose:
             print(out, flush=True)
+            if r.stderr:
+                print(r.stderr, flush=True)
 
     def loop() -> None:
         # Don't fire immediately on startup; let the state-watcher seed
@@ -899,7 +940,7 @@ def _start_backfill_worker() -> None:
                     last_at = _parse_iso(entry.get('last_attempt_at') or '')
                     if last_at and (now - last_at) < BACKFILL_RETRY_S:
                         continue
-                    _run_one(citekey)
+                    _run_one(entry)
                     # Process one entry per tick so we never queue several
                     # Chromium launches in parallel; the next tick picks
                     # up the next eligible entry.

@@ -230,3 +230,46 @@ def test_api_backlog_count_matches_entry_snapshot(monkeypatch):
     assert payload["scope"] == "tag"
     assert payload["tag"] == "p011"
     assert captured_tags == ["p011"]
+
+
+def test_backfill_outcome_reports_subprocess_stderr():
+    outcome, detail = pdf_backlog_server._backfill_outcome(
+        "BlochJohnson2021Climate",
+        1,
+        "",
+        "sqlite3.OperationalError: database is locked\n",
+    )
+
+    assert outcome == "failed"
+    assert "rc=1" in detail
+    assert "database is locked" in detail
+
+
+def test_mark_backfill_subprocess_failure_updates_backlog(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        pdf_backlog_server.pdf_backlog,
+        "add",
+        lambda doi, **kwargs: calls.append((doi, kwargs)),
+    )
+    entry = {
+        "doi": "10.1029/2020gl089074",
+        "title": "Climate Sensitivity Increases",
+        "citekey": "BlochJohnson2021Climate",
+    }
+
+    pdf_backlog_server._mark_backfill_subprocess_failure(
+        entry,
+        "rc=1 sqlite3.OperationalError: database is locked",
+    )
+
+    assert calls == [
+        (
+            "10.1029/2020gl089074",
+            {
+                "title": "Climate Sensitivity Increases",
+                "citekey": "BlochJohnson2021Climate",
+                "tried": ["backfill-subprocess"],
+            },
+        )
+    ]
