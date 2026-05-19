@@ -167,6 +167,7 @@ _PREPRINT_DOI_PREFIXES = {
     '10.31219',  # OSF preprints
     '10.26434',  # chemrxiv
     '10.20944',  # preprints.org
+    '10.22541',  # ESS Open Archive
 }
 
 

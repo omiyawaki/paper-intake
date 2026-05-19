@@ -31,3 +31,20 @@ def test_fetch_pdf_passes_env_timeouts_to_fetcher(monkeypatch, tmp_path):
     assert Path(tmp_path / "A PDF.pdf").exists()
     assert calls == [(candidate, 456, 1234)]
 
+
+def test_build_candidates_includes_essoar_pdf_for_preprint_doi():
+    candidates = pdf_fetch.build_candidates(
+        "10.22541/essoar.15002298/v1",
+        "https://doi.org/10.22541/essoar.15002298/v1",
+    )
+
+    assert [
+        (candidate.label, candidate.landing_url, candidate.pdf_url)
+        for candidate in candidates
+    ][:1] == [
+        (
+            "essoar-pdf",
+            "https://essopenarchive.org/doi/full/10.22541/essoar.15002298/v1",
+            "https://essopenarchive.org/doi/pdf/10.22541/essoar.15002298/v1",
+        )
+    ]

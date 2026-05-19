@@ -172,6 +172,14 @@ def build_candidates(doi: str, publisher_url: str) -> list[Candidate]:
             f'https://egusphere.copernicus.org/preprints/{m.group(1).split("-")[0]}/{slug}/{slug}.pdf',
         ))
 
+    # ESS Open Archive preprints (10.22541/essoar.<id>/v<version>).
+    if prefix == '10.22541' and '/essoar.' in doi.lower():
+        out.append(Candidate(
+            'essoar-pdf',
+            f'https://essopenarchive.org/doi/full/{doi}',
+            f'https://essopenarchive.org/doi/pdf/{doi}',
+        ))
+
     # EGU final journal publications (10.5194/<journal>-<vol>-<page>-<year>)
     # — ACP, ESD, GMD, BG, TC, CP, WCD, etc. URL pattern is
     # <journal>.copernicus.org/articles/<vol>/<page>/<year>/<slug>.pdf
