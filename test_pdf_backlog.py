@@ -51,6 +51,28 @@ def test_add_accepts_citekey_when_doi_is_missing(monkeypatch, tmp_path):
     assert pdf_backlog.count() == 0
 
 
+def test_tried_for_returns_recorded_candidates(monkeypatch, tmp_path):
+    backlog = tmp_path / "pdf_backlog.json"
+    monkeypatch.setattr(pdf_backlog, "BACKLOG_PATH", backlog)
+    monkeypatch.setattr(pdf_backlog, "GLEAN_INDEX", tmp_path / "missing-index.sqlite")
+
+    # No entry yet.
+    assert pdf_backlog.tried_for(doi="10.1000/fresh") == []
+
+    # DOI-keyed entry (what `glean add` writes); lookup is case-insensitive.
+    pdf_backlog.add(
+        "10.1000/fresh", title="Fresh", citekey="Fresh2026",
+        tried=["doi.org-meta", "unpaywall"],
+    )
+    assert pdf_backlog.tried_for(doi="10.1000/FRESH") == ["doi.org-meta", "unpaywall"]
+    # The entry is DOI-keyed, so a citekey lookup for it finds nothing.
+    assert pdf_backlog.tried_for(citekey="Fresh2026") == []
+
+    # citekey-keyed entry (DOI missing) is found via the citekey fallback.
+    pdf_backlog.add("", title="NoDoi", citekey="NoDoi2026", tried=["publisher"])
+    assert pdf_backlog.tried_for(citekey="NODOI2026") == ["publisher"]
+
+
 def test_reconcile_removes_citekey_entries_with_attachments(monkeypatch, tmp_path):
     backlog = tmp_path / "pdf_backlog.json"
     index = tmp_path / "index.sqlite"

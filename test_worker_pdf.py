@@ -1,3 +1,4 @@
+import types
 from pathlib import Path
 
 import worker
@@ -39,3 +40,88 @@ def test_process_verified_paper_skips_fetch_when_glean_add_attached_pdf(
     assert outcome.status == "added"
     assert outcome.pdf_filename == "Berkes.pdf"
     assert outcome.pdf_tried == []
+
+
+def test_process_verified_paper_no_refetch_when_glean_add_queued_backlog(
+    monkeypatch,
+):
+    """quick_add path: `glean add` already fetched-or-queued. When it failed
+    to attach, worker must NOT re-fetch; it surfaces the tried candidates from
+    the backlog entry `glean add` wrote."""
+    monkeypatch.setattr(worker, "glean_find_by_title_and_doi", lambda *_: None)
+    monkeypatch.setattr(worker, "glean_quick_add", lambda *_: ("Smith2024Fresh", True))
+    monkeypatch.setattr(worker, "glean_get_pages", lambda *_: "")
+    monkeypatch.setattr(worker, "glean_clear_fields", lambda *_, **__: True)
+    monkeypatch.setattr(worker, "_glean_main_attachment_path", lambda *_: None)
+    monkeypatch.setattr(worker, "_check_supersession", lambda *_, **__: None)
+    monkeypatch.setattr(worker, "log", lambda *_, **__: None)
+    monkeypatch.setattr(
+        worker.pdf_backlog, "tried_for",
+        lambda **__: ["doi.org-meta", "unpaywall"],
+    )
+
+    def fail_fetch(*_, **__):
+        raise AssertionError("worker should not re-fetch on the quick_add path")
+
+    monkeypatch.setattr(worker, "fetch_pdf", fail_fetch)
+
+    outcome = worker._process_verified_paper(
+        worker.Paper(
+            title="A fresh paper",
+            authors_line="Smith, Jane",
+            publisher_url="https://doi.org/10.1000/fresh",
+        ),
+        "10.1000/fresh",
+        "test",
+        set(),
+        False,
+        None,
+    )
+
+    assert outcome.status == "added"
+    assert outcome.pdf_filename is None
+    assert outcome.pdf_tried == ["doi.org-meta", "unpaywall"]
+
+
+def test_process_verified_paper_manual_add_still_fetches(monkeypatch):
+    """manual_add (review-queue fallback) bypasses `glean add`, which never
+    fetches a PDF — so worker must still fetch inline on that path."""
+    calls = []
+
+    monkeypatch.setattr(worker, "glean_find_by_title_and_doi", lambda *_: None)
+    monkeypatch.setattr(worker, "glean_manual_add", lambda *_, **__: ("Smith2024Fresh", True))
+    monkeypatch.setattr(worker, "glean_get_pages", lambda *_: "")
+    monkeypatch.setattr(worker, "glean_clear_fields", lambda *_, **__: True)
+    monkeypatch.setattr(worker, "_glean_main_attachment_path", lambda *_: None)
+    monkeypatch.setattr(worker, "glean_get_title", lambda *_: "A fresh paper")
+    monkeypatch.setattr(worker, "glean_set_attachment", lambda *_, **__: True)
+    monkeypatch.setattr(worker, "_check_supersession", lambda *_, **__: None)
+    monkeypatch.setattr(worker, "log", lambda *_, **__: None)
+
+    def fake_fetch(*_, **__):
+        calls.append(True)
+        return types.SimpleNamespace(
+            filename="Smith.pdf", tried=["publisher"],
+            candidate_label="publisher", reason="",
+        )
+
+    monkeypatch.setattr(worker, "fetch_pdf", fake_fetch)
+
+    outcome = worker._process_verified_paper(
+        worker.Paper(
+            title="A fresh paper",
+            authors_line="Smith, Jane",
+            publisher_url="https://doi.org/10.1000/fresh",
+        ),
+        "10.1000/fresh",
+        "review-queue",
+        set(),
+        False,
+        None,
+        manual_meta={"year": 2024, "journal": "", "url": ""},
+    )
+
+    assert calls == [True]  # inline fetch happened
+    assert outcome.status == "added"
+    assert outcome.pdf_filename == "Smith.pdf"
+    assert outcome.pdf_tried == ["publisher"]

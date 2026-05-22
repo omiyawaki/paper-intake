@@ -373,17 +373,25 @@ def _process_verified_paper(paper: Paper, doi: str, method: str,
 
     already_added_dois.add(doi_lc)
 
-    # PDF fetch. Use the glean-stored title so the filename matches the
-    # library's convention (CrossRef-normalized, Unicode-safe). Fetch failures
-    # are non-fatal — the reference is already added; the email can still be
-    # deleted. User is instructed to fetch manually and attach with glean.
+    # PDF handling. The quick_add path shells out to `glean add`, which since
+    # glean cf0dfc1 already does a best-effort PDF fetch and queues pdf_backlog
+    # on failure — so re-fetching here would launch a second headless browser
+    # for the same record. Instead we read the resulting state: an attached PDF
+    # means the add fetched it; no attachment means the add already queued the
+    # backlog, and we surface the candidates it tried from that entry. The
+    # manual_add path (review-queue fallback) bypasses `glean add` and never
+    # fetches, so we still fetch inline there. Failures are non-fatal — the
+    # reference is added and the email can still be deleted.
     pdf_filename: Optional[str] = None
     pdf_tried: list[str] = []
     existing_pdf = _glean_main_attachment_path(pub_id)
     if existing_pdf:
         pdf_filename = os.path.basename(existing_pdf)
-        log(f'PDF ALREADY ATTACHED for {doi}: "{pdf_filename}"')
-    else:
+        log(f'PDF ATTACHED for {doi}: "{pdf_filename}"')
+    elif manual_meta:
+        # manual_add saved the record without a PDF fetch; do it inline here.
+        # Use the glean-stored title so the filename matches the library's
+        # convention (CrossRef-normalized, Unicode-safe).
         staging = tempfile.mkdtemp(prefix="paper_intake_pdf_")
         try:
             be_title = glean_get_title(pub_id) or paper.title
@@ -405,6 +413,13 @@ def _process_verified_paper(paper: Paper, doi: str, method: str,
         finally:
             try: os.rmdir(staging)
             except OSError: pass
+    else:
+        # quick_add path: `glean add` already fetched-or-queued. Surface the
+        # candidates it tried (from the backlog entry it wrote) for the outcome
+        # and report; never re-fetch.
+        pdf_tried = pdf_backlog.tried_for(doi=doi, citekey=pub_id)
+        log(f'PDF NOT ATTACHED by `glean add` for {doi}: '
+            f'tried={pdf_tried}; tracked in pdf_backlog.')
 
     # Supersession check: did we just add a journal version of an existing
     # preprint, or a redundant preprint of an existing paper?

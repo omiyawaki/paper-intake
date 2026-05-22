@@ -239,6 +239,22 @@ def remove(identifier: str) -> bool:
     return False
 
 
+def tried_for(doi: str = '', citekey: str = '') -> list[str]:
+    """Return the recorded `tried` candidate labels for a DOI (or citekey)
+    from the durable backlog, or [] when no entry exists.
+
+    Lets paper_intake's add path surface the candidates `glean add` already
+    attempted (it writes this entry on fetch failure) without re-running the
+    fetch itself.
+    """
+    data = _load()
+    for key in (doi.lower() if doi else '',
+                f"citekey:{citekey.lower()}" if citekey else ''):
+        if key and key in data:
+            return list(data[key].get('tried') or [])
+    return []
+
+
 def list_entries(tag: Optional[str] = None) -> list[dict]:
     """Return backlog entries sorted oldest-first.
 
