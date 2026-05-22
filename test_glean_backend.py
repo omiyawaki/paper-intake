@@ -152,11 +152,13 @@ def test_quick_add_duplicate_returns_existing(tmp_library, monkeypatch):
     assert was_added is False
 
 
-def test_quick_add_uses_pdf_fetch_timeout(monkeypatch):
+def test_quick_add_bounds_pdf_fetch(monkeypatch):
+    monkeypatch.delenv("PAPER_INTAKE_PDF_TIMEOUT_MS", raising=False)
+    monkeypatch.delenv("PAPER_INTAKE_PDF_LANDING_WAIT_MS", raising=False)
     calls = []
 
-    def fake_run(*args, timeout):
-        calls.append((args, timeout))
+    def fake_run(*args, timeout, env=None):
+        calls.append((args, timeout, env))
         return 0, "Smith2026Paper", ""
 
     monkeypatch.setattr(gb, "_run", fake_run)
@@ -164,7 +166,34 @@ def test_quick_add_uses_pdf_fetch_timeout(monkeypatch):
     citekey, was_added = gb.glean_quick_add("10.1234/x")
 
     assert (citekey, was_added) == ("Smith2026Paper", True)
-    assert calls == [(("add", "--quiet", "10.1234/x"), 180.0)]
+    assert len(calls) == 1
+    args, timeout, env = calls[0]
+    assert args == ("add", "--quiet", "10.1234/x")
+    assert timeout == 180.0
+    # The best-effort PDF fetch must stay inside the add budget so a slow
+    # candidate can't get the subprocess killed after the record is saved.
+    assert env["PAPER_INTAKE_PDF_TIMEOUT_MS"] == "20000"
+    assert env["PAPER_INTAKE_PDF_LANDING_WAIT_MS"] == "1000"
+
+
+def test_add_env_bounds_pdf_fetch(monkeypatch):
+    monkeypatch.delenv("PAPER_INTAKE_PDF_TIMEOUT_MS", raising=False)
+    monkeypatch.delenv("PAPER_INTAKE_PDF_LANDING_WAIT_MS", raising=False)
+
+    env = gb._add_env()
+
+    assert env["PAPER_INTAKE_PDF_TIMEOUT_MS"] == "20000"
+    assert env["PAPER_INTAKE_PDF_LANDING_WAIT_MS"] == "1000"
+
+
+def test_add_env_preserves_operator_overrides(monkeypatch):
+    monkeypatch.setenv("PAPER_INTAKE_PDF_TIMEOUT_MS", "45000")
+    monkeypatch.setenv("PAPER_INTAKE_PDF_LANDING_WAIT_MS", "2500")
+
+    env = gb._add_env()
+
+    assert env["PAPER_INTAKE_PDF_TIMEOUT_MS"] == "45000"
+    assert env["PAPER_INTAKE_PDF_LANDING_WAIT_MS"] == "2500"
 
 
 def test_split_review_authors_full_names():

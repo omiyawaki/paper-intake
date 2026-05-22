@@ -275,21 +275,21 @@ def test_mark_backfill_subprocess_failure_updates_backlog(monkeypatch):
     ]
 
 
-def test_backfill_subprocess_env_uses_short_browser_timeouts(monkeypatch):
+def test_bounded_pdf_subprocess_env_uses_short_browser_timeouts(monkeypatch):
     monkeypatch.delenv("PAPER_INTAKE_PDF_TIMEOUT_MS", raising=False)
     monkeypatch.delenv("PAPER_INTAKE_PDF_LANDING_WAIT_MS", raising=False)
 
-    env = pdf_backlog_server._backfill_subprocess_env()
+    env = pdf_backlog_server._bounded_pdf_subprocess_env()
 
     assert env["PAPER_INTAKE_PDF_TIMEOUT_MS"] == "20000"
     assert env["PAPER_INTAKE_PDF_LANDING_WAIT_MS"] == "1000"
 
 
-def test_backfill_subprocess_env_preserves_operator_overrides(monkeypatch):
+def test_bounded_pdf_subprocess_env_preserves_operator_overrides(monkeypatch):
     monkeypatch.setenv("PAPER_INTAKE_PDF_TIMEOUT_MS", "45000")
     monkeypatch.setenv("PAPER_INTAKE_PDF_LANDING_WAIT_MS", "2500")
 
-    env = pdf_backlog_server._backfill_subprocess_env()
+    env = pdf_backlog_server._bounded_pdf_subprocess_env()
 
     assert env["PAPER_INTAKE_PDF_TIMEOUT_MS"] == "45000"
     assert env["PAPER_INTAKE_PDF_LANDING_WAIT_MS"] == "2500"

@@ -872,7 +872,15 @@ def _mark_backfill_subprocess_failure(entry: dict, detail: str) -> None:
     )
 
 
-def _backfill_subprocess_env() -> dict[str, str]:
+def _bounded_pdf_subprocess_env() -> dict[str, str]:
+    """Env for a subprocess that does a best-effort Playwright PDF fetch.
+
+    Caps the per-candidate browser timeout so a slow/blocked publisher can't
+    run the fetch long enough to blow the parent subprocess budget. Used by
+    both the backlog backfill worker and the interactive review-add path
+    (which spawns worker.py --add, and that in turn shells out to glean add —
+    both do a PDF fetch). setdefault so an operator override still wins.
+    """
     env = os.environ.copy()
     env.setdefault('PAPER_INTAKE_PDF_TIMEOUT_MS', str(BACKFILL_PDF_TIMEOUT_MS))
     env.setdefault(
@@ -911,7 +919,7 @@ def _start_backfill_worker() -> None:
                 [GLEAN_PYTHON, '-m', 'glean.cli', 'backfill-pdfs',
                  '--citekey', citekey],
                 capture_output=True, text=True,
-                env=_backfill_subprocess_env(),
+                env=_bounded_pdf_subprocess_env(),
                 timeout=BACKFILL_PER_RUN_TIMEOUT_S,
             )
         except Exception as e:
@@ -1205,6 +1213,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             r = subprocess.run(
                 ['/usr/bin/python3', WORKER_PY, '--add', doi],
                 capture_output=True, text=True,
+                env=_bounded_pdf_subprocess_env(),
                 timeout=REVIEW_ADD_WORKER_TIMEOUT_S,
             )
         except subprocess.TimeoutExpired:

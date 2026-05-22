@@ -49,15 +49,40 @@ _CLI = [GLEAN_PYTHON, "-m", "glean.cli"]
 _TIMEOUT = 60.0
 _ADD_TIMEOUT = 180.0
 
+# `glean add` saves the record and then does a best-effort PDF fetch. That
+# fetch tries each candidate twice (~2*timeout + 3s backoff), so the glean
+# default of 90s/candidate lets a single slow candidate run ~183s — past
+# _ADD_TIMEOUT. The subprocess then gets killed *after* the record is already
+# on disk: the add looks like a failure even though it succeeded, and the PDF
+# is never queued to the backlog. Bound the fetch so it always finishes inside
+# the add budget; PDFs that can't be grabbed in time fall through to the
+# pdf_backlog (auto + manual backfill). Mirrors the limits pdf_backlog_server
+# applies to its own backfill subprocess.
+_ADD_PDF_TIMEOUT_MS = 20000
+_ADD_PDF_LANDING_WAIT_MS = 1000
 
-def _run(*args: str, timeout: float = _TIMEOUT) -> tuple[int, str, str]:
+
+def _run(*args: str, timeout: float = _TIMEOUT,
+         env: Optional[dict[str, str]] = None) -> tuple[int, str, str]:
     """Invoke the glean CLI. Returns (returncode, stdout_stripped, stderr_stripped)."""
     r = subprocess.run(
         _CLI + list(args),
         capture_output=True, text=True, timeout=timeout,
-        env=os.environ.copy(),
+        env=env if env is not None else os.environ.copy(),
     )
     return r.returncode, r.stdout.strip(), r.stderr.strip()
+
+
+def _add_env() -> dict[str, str]:
+    """Env for the `glean add` subprocess with a bounded best-effort PDF fetch.
+
+    setdefault so an operator-provided override still wins.
+    """
+    env = os.environ.copy()
+    env.setdefault("PAPER_INTAKE_PDF_TIMEOUT_MS", str(_ADD_PDF_TIMEOUT_MS))
+    env.setdefault("PAPER_INTAKE_PDF_LANDING_WAIT_MS",
+                   str(_ADD_PDF_LANDING_WAIT_MS))
+    return env
 
 
 def _ro_conn() -> sqlite3.Connection:
@@ -205,7 +230,7 @@ def glean_quick_add(doi: str, title: str = "") -> tuple[Optional[str], bool]:
     was_added=False when a duplicate already existed (exit 4; citekey still returned).
     Returns (None, False) on resolve/network/validation failure.
     """
-    rc, out, _ = _run("add", "--quiet", doi, timeout=_ADD_TIMEOUT)
+    rc, out, _ = _run("add", "--quiet", doi, timeout=_ADD_TIMEOUT, env=_add_env())
     if rc == 0:
         return (out or None), True
     if rc == 4:
