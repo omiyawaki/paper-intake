@@ -15,7 +15,6 @@ near-dormant journal every week (and miss a flurry).
 """
 from __future__ import annotations
 
-import sqlite3
 import statistics
 from typing import Iterable, Optional
 
@@ -45,25 +44,6 @@ def cadence_from_timestamps(timestamps_s: Iterable[float], **kwargs) -> float:
     return cadence_from_intervals(intervals, **kwargs)
 
 
-def cadence_from_nnw_db(feed_url: str, nnw_db_path: str,
-                        recent_n: int = 100, **kwargs) -> float:
-    """Read recent publication timestamps for a feed from NNW's DB and
-    derive a cadence. Useful for bootstrapping when we don't yet have
-    our own observation history."""
-    conn = sqlite3.connect(f'file:{nnw_db_path}?mode=ro&immutable=1', uri=True)
-    try:
-        rows = conn.execute(
-            'SELECT datePublished FROM articles WHERE feedID = ? '
-            'ORDER BY datePublished DESC LIMIT ?',
-            (feed_url, recent_n),
-        ).fetchall()
-    except Exception:
-        return kwargs.get('fallback_s', DEFAULT_FALLBACK)
-    finally:
-        conn.close()
-    return cadence_from_timestamps(
-        (row[0] for row in rows if row[0]), **kwargs
-    )
 
 
 def humanize(seconds: float) -> str:
@@ -77,22 +57,9 @@ def humanize(seconds: float) -> str:
 
 
 if __name__ == '__main__':
-    # Quick CLI: cadence.py <feed_url>
+    # Quick CLI demo: cadence.py <feed_url>  (uses timestamps if you have data)
+    # For real usage, feed the timestamps you have observed into cadence_from_timestamps().
     import sys
-    nnw = (
-        '/Users/miyawaki/Library/Containers/com.ranchero.NetNewsWire-Evergreen/'
-        'Data/Library/Application Support/NetNewsWire/Accounts/2_iCloud/DB.sqlite3'
-    )
+    print("cadence.py is a library. See cadence_from_timestamps() and cadence_from_intervals().")
     if len(sys.argv) > 1:
-        url = sys.argv[1]
-        c = cadence_from_nnw_db(url, nnw)
-        print(f'{url}: cadence={humanize(c)}')
-    else:
-        # Print cadence for all feeds in NNW
-        conn = sqlite3.connect(f'file:{nnw}?mode=ro&immutable=1', uri=True)
-        urls = [r[0] for r in conn.execute(
-            'SELECT DISTINCT feedID FROM articles').fetchall()]
-        conn.close()
-        for url in urls:
-            c = cadence_from_nnw_db(url, nnw)
-            print(f'{humanize(c):>6}  {url}')
+        print("Example: provide your own list of timestamps to the functions.")

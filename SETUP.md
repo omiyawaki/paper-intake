@@ -3,7 +3,7 @@
 Two intake sources, one downstream pipeline:
 
 - **Google Scholar email alerts** — reactive (Mail rule fires worker per alert)
-- **NetNewsWire RSS feeds** — polling (launchd runs reader every 60 min, filtered by 3-LLM consensus before invoking worker)
+- **Journal RSS/Atom feeds** — active direct polling via custom_poller.py (launchd --tick, conditional GET, per-feed cadence, 4-LLM council filter)
 - **Direct CLI** (`worker.py --add <doi>` or via the `add-paper` Claude skill)
 
 ## Files
@@ -13,8 +13,12 @@ Two intake sources, one downstream pipeline:
   resolver.py              DOI extraction; data-driven via publishers.json
   pdf_fetch.py             PDF acquisition via headless Chromium (Playwright)
   worker.py                core add pipeline (--eml / --message-id / --scan / --add)
-  relevance_filter.py      LLM-based save|maybe|skip classifier (3-LLM consensus)
-  nnw_reader.py            poll NetNewsWire DB and route through filter → worker
+  relevance_filter.py      LLM-based save|maybe|skip classifier (4-LLM council: claude+codex+gemini+grok)
+  routing.py               shared verdict routing (save/maybe/skip) + journal name helper
+  custom_poller.py         active RSS poller (direct feeds.json, conditional GET, cadence)
+  cadence.py               per-feed polling cadence logic
+  feeds.json               monitored journal RSS/Atom feeds (the source of truth)
+  feed_state.json          per-feed last-poll / cadence state (git-ignored)
   build_interests.py       regenerate interests.md from library via Claude CLI
   decisions.py             user-decision capture for the learning loop
   inventory.py             regenerate local library_publishers.md
@@ -23,10 +27,9 @@ Two intake sources, one downstream pipeline:
   interests_context.md     hand-curated philosophical preferences
   decisions.jsonl          append-only log of user save/skip overrides
   review_queue.md          maybe-verdict items awaiting your decision
-  nnw_processed.json       state file: NNW article id → filter verdict
   fixtures/*.eml           saved sample alerts for dev/regression testing
   worker.log               worker decisions
-  nnw_reader.log           NNW reader decisions
+  custom_poller.log        RSS poller decisions (main one you watch)
   launchd.{out,err}.log    launchd-level stdout/stderr (env / path failures)
   failures.log             emails retained because of errors
   unknown_publishers.log   breadcrumbs for new publishers
@@ -36,26 +39,33 @@ Two intake sources, one downstream pipeline:
   SETUP.md                 this file
 ```
 
-## RSS pipeline (NetNewsWire)
+## RSS pipeline (custom_poller + feeds.json)
 
-A launchd agent at `~/Library/LaunchAgents/com.miyawaki.paperintake.plist` runs `nnw_reader.py --scan` every 60 minutes. The reader:
+The installed launchd job (`com.miyawaki.paperintake.plist`) runs
+`custom_poller.py --tick` every 5 minutes. The poller:
 
-1. Reads unread articles from NNW's iCloud-account SQLite DB (read-only).
-2. Extracts DOI + abstract + authors (falls back to CrossRef when contentHTML is sparse, e.g. AMS feeds).
-3. Runs each through the 3-LLM consensus relevance filter.
-4. Routes verdicts:
-   - `save` → `worker.py --add <doi>` (full glean pipeline)
-   - `maybe` → appended to `review_queue.md` with reasoning + one-line accept command
-   - `skip` → logged, no further action
-5. Tracks processed article IDs in `nnw_processed.json`.
+1. Reads `feeds.json` (your list of journal RSS/Atom feed URLs + display names).
+2. For each feed whose `next_poll_at` is due, does a conditional GET and parses
+   new entries.
+3. Extracts DOI + metadata (with CrossRef fallback).
+4. Runs candidates through the 4-LLM council relevance filter.
+5. Routes:
+   - `save`  → `worker.py --add <doi>`
+   - `maybe` → appended to `review_queue.md` for your review
+   - `skip`  → logged
+
+Cadence per feed is learned from the publication timestamps you have already
+seen (stored in `feed_state.json`). Sleep catch-up works automatically.
 
 ```bash
-# Force a scan now (e.g., after editing interests files)
-python3 ~/tools/paper_intake/nnw_reader.py --scan
+# Force a poll right now
+python3 ~/tools/paper_intake/custom_poller.py --tick
 
-# Stop or restart the polling agent
-launchctl unload ~/Library/LaunchAgents/com.miyawaki.paperintake.plist
-launchctl load -w ~/Library/LaunchAgents/com.miyawaki.paperintake.plist
+# Inspect the current schedule for all your feeds
+python3 ~/tools/paper_intake/custom_poller.py --status
+
+# Recompute cadences from observed history after a while
+python3 ~/tools/paper_intake/custom_poller.py --learn-cadence
 ```
 
 ## Continuous learning loop
@@ -99,7 +109,7 @@ The launchd polling job runs `worker.py --scan` (via `custom_poller.py --tick`) 
 
 ### The poller runs automatically
 
-The launchd job ticks every 5 minutes and handles both RSS and Scholar alerts. Watch `worker.log` and `nnw_reader.log` (or `custom_poller.log`) for activity.
+The launchd job ticks every 5 minutes and handles both RSS and Scholar alerts. Watch `worker.log` and `custom_poller.log` for activity.
 
 ### Manual catch-up of Scholar alerts
 ```bash

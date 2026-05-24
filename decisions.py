@@ -19,7 +19,6 @@ from typing import Optional
 
 TOOL_DIR = os.path.dirname(os.path.abspath(__file__))
 DECISIONS_PATH = os.path.join(TOOL_DIR, 'decisions.jsonl')
-NNW_PROCESSED_PATH = os.path.join(TOOL_DIR, 'nnw_processed.json')
 
 
 def log_decision(doi: str, user_decision: str, *, title: str = '',
@@ -59,47 +58,32 @@ def load_recent_decisions(n: int = 12) -> list[dict]:
     return rows[-n:][::-1]
 
 
-def lookup_filter_verdict(doi: str) -> Optional[dict]:
-    """Find the filter's prior verdict for this DOI in NNW state."""
-    if not os.path.exists(NNW_PROCESSED_PATH):
-        return None
-    with open(NNW_PROCESSED_PATH) as f:
-        state = json.load(f)
-    doi_lc = doi.lower()
-    for art_id, rec in state.get('processed', {}).items():
-        if rec.get('doi', '').lower() == doi_lc:
-            return rec
-    return None
 
 
 # ---------- CLI ----------
 
 def cmd_reject(args):
-    rec = lookup_filter_verdict(args.doi)
     log_decision(
         args.doi,
         user_decision='skip',
-        title=(rec or {}).get('title', args.title),
-        filter_decision=(rec or {}).get('decision', ''),
-        filter_reason=(rec or {}).get('reason', ''),
+        title=args.title,
+        filter_decision='',
+        filter_reason='',
         source='cli-reject',
     )
     print(f'Recorded reject for {args.doi}')
-    if rec:
-        print(f'  filter had said: {rec.get("decision")}')
 
 
 def cmd_accept(args):
     """Capture an explicit accept (separate from the worker --add path which
     captures it automatically). Useful for back-filling decisions on items
     already added to glean earlier."""
-    rec = lookup_filter_verdict(args.doi)
     log_decision(
         args.doi,
         user_decision='save',
-        title=(rec or {}).get('title', args.title),
-        filter_decision=(rec or {}).get('decision', ''),
-        filter_reason=(rec or {}).get('reason', ''),
+        title=args.title,
+        filter_decision='',
+        filter_reason='',
         source='cli-accept',
     )
     print(f'Recorded accept for {args.doi}')

@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from relevance_filter import (
     PaperMeta, Verdict, classify_paper, _BACKEND_FNS, build_prompt,
     classify_with_claude, classify_with_codex, classify_with_gemini,
+    classify_with_grok,
 )
 
 LIBRARY_INDEX = '/Users/miyawaki/Documents/Work/reviews/tools/library_index.json'

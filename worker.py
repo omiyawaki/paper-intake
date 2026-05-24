@@ -653,23 +653,9 @@ def run_add(identifier: str, dry_run: bool):
         _emit_digest_events([outcome])
     _maybe_regen_inventory([outcome])
     if not dry_run and any(o.status == 'added' for o in outcome.paper_outcomes):
-        try:
-            from decisions import lookup_filter_verdict, log_decision
-            prior = lookup_filter_verdict(doi)
-            # Capture only when the filter had previously seen this paper and
-            # NOT recommended save (so the accept is meaningful learning).
-            if prior and prior.get('decision') != 'save':
-                log_decision(
-                    doi=doi, user_decision='save',
-                    title=paper.title or prior.get('title', ''),
-                    filter_decision=prior.get('decision', ''),
-                    filter_reason=prior.get('reason', ''),
-                    source='worker-add',
-                )
-                log(f'DECISION CAPTURED: user accepted {doi} '
-                    f'(filter had said {prior.get("decision")})')
-        except Exception as e:
-            log(f'WARN: decision capture failed: {e}')
+        # Decision capture for learning happens via the review queue flow
+        # or explicit decisions.py CLI for cases where the filter was consulted.
+        pass
     _report([outcome])
     if not outcome.all_clean:
         sys.exit(2)

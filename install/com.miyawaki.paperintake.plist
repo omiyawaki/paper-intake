@@ -29,7 +29,7 @@
     <integer>300</integer>
 
     <!-- launchd's default PATH is sparse. Provide one that includes
-         Homebrew (claude, codex, gemini, gh) and pyenv if you ever
+         Homebrew (claude, codex, gemini, gh) + ~/.local/bin (grok) and pyenv if you ever
          add it. -->
     <key>EnvironmentVariables</key>
     <dict>

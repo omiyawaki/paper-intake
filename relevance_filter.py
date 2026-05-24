@@ -5,11 +5,16 @@ or skipped. Reads two profile files:
     - interests.md         (auto-generated topic profile from library)
     - interests_context.md (hand-curated philosophical preferences)
 
-Two LLM backends, both subscription-billed via their respective CLIs:
-    - claude:  anthropic claude-code CLI
+Four LLM backends run in parallel for the default 'consensus' mode; majority
+vote (with tie -> maybe) produces the final decision. Each is invoked via its
+subscription CLI:
+    - claude:  anthropic claude-code CLI (default: haiku)
     - codex:   openai codex CLI
+    - gemini:  google gemini CLI
+    - grok:    xAI grok CLI (headless -p + sandboxed)
 
-Both use JSON-Schema-constrained output so the verdict is structured.
+Claude/codex use JSON-Schema-constrained output; gemini/grok are prompted for
+JSON and parsed defensively.
 """
 from __future__ import annotations
 
@@ -296,6 +301,51 @@ def classify_with_codex(prompt: str, model: Optional[str] = None,
     )
 
 
+def classify_with_grok(prompt: str, model: Optional[str] = None,
+                       timeout: int = 120) -> Verdict:
+    """Invoke grok (xAI) via the local grok CLI in headless single-turn mode.
+
+    Uses --sandbox read-only and a broad --disallowed-tools denylist so the
+    classification call cannot modify state, run commands, or spawn agents.
+    Output is captured via --output-format json; the verdict JSON is parsed
+    from the wrapper's `text` field (prompt already instructs pure JSON).
+    """
+    t0 = time.time()
+    disallowed = (
+        'Agent,run_terminal_cmd,web_search,web_fetch,search_replace,'
+        'read_file,list_dir,grep,write_file,edit_file'
+    )
+    cmd = [
+        'grok', '-p', prompt,
+        '--output-format', 'json',
+        '--sandbox', 'read-only',
+        '--disallowed-tools', disallowed,
+        '--no-subagents',
+        '--no-memory',
+        '--disable-web-search',
+    ]
+    if model:
+        cmd += ['-m', model]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    latency = time.time() - t0
+    if r.returncode != 0:
+        raise RuntimeError(f'grok failed: {r.stderr.strip()[:300]}')
+    try:
+        wrapper = json.loads(r.stdout)
+        if isinstance(wrapper, dict):
+            text = wrapper.get('text', r.stdout)
+        else:
+            text = r.stdout
+    except json.JSONDecodeError:
+        text = r.stdout
+    data = _parse_verdict_json(text)
+    return Verdict(
+        decision=data['decision'], confidence=data['confidence'],
+        reason=data['reason'], backend='grok', model=model or 'default',
+        latency_s=round(latency, 2),
+    )
+
+
 # ---------- consensus reconciliation ----------
 
 _CONF_RANK = {'high': 3, 'medium': 2, 'low': 1}
@@ -368,6 +418,7 @@ _BACKEND_FNS = {
     'claude': lambda p, m: classify_with_claude(p, model=m or 'haiku'),
     'codex':  lambda p, m: classify_with_codex(p, model=m),
     'gemini': lambda p, m: classify_with_gemini(p, model=m),
+    'grok':   lambda p, m: classify_with_grok(p, model=m),
 }
 
 
@@ -378,10 +429,11 @@ def classify_paper(meta: PaperMeta, backend: str = 'consensus',
     if backend in _BACKEND_FNS:
         return _BACKEND_FNS[backend](prompt, model)
     if backend == 'consensus':
-        # All three backends, parallel, then reconcile by majority vote.
+        # All four backends (claude+codex+gemini+grok), parallel, then
+        # reconcile by majority vote (see reconcile() for tie rules).
         if parallel:
             from concurrent.futures import ThreadPoolExecutor
-            with ThreadPoolExecutor(max_workers=3) as ex:
+            with ThreadPoolExecutor(max_workers=4) as ex:
                 futs = {b: ex.submit(fn, prompt, model)
                         for b, fn in _BACKEND_FNS.items()}
                 verdicts = []
@@ -414,18 +466,18 @@ def main():
     ap.add_argument('--abstract', default='')
     ap.add_argument('--doi', default='')
     ap.add_argument('--backend',
-                    choices=['claude', 'codex', 'gemini', 'consensus', 'all'],
+                    choices=['claude', 'codex', 'gemini', 'grok', 'consensus', 'all'],
                     default='consensus',
-                    help='consensus = run all three, reconcile via majority '
-                         'vote (default). all = run all three and print each '
-                         'verdict separately.')
+                    help='consensus = run all four (claude+codex+gemini+grok), '
+                         'reconcile via majority vote (default). all = run all '
+                         'and print each verdict separately.')
     ap.add_argument('--model', default=None)
     args = ap.parse_args()
     meta = PaperMeta(title=args.title, authors=args.authors,
                      journal=args.journal, abstract=args.abstract,
                      doi=args.doi)
     if args.backend == 'all':
-        for b in ('claude', 'codex', 'gemini'):
+        for b in list(_BACKEND_FNS.keys()):
             try:
                 v = classify_paper(meta, backend=b, model=args.model)
             except Exception as e:

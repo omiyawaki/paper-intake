@@ -7,7 +7,7 @@ Automates getting academic papers into glean from multiple sources, with an LLM-
 | Trigger | Mechanism |
 |---|---|
 | Google Scholar email alerts | launchd ticks every 5 min, polls iCloud INBOX directly via IMAP without a Mail.app dependency; routes new alerts through the worker |
-| Journal RSS feeds | launchd same tick, polls per-feed-cadence with conditional GET; runs items through 3-LLM relevance filter before the worker |
+| Journal RSS feeds | launchd same tick, polls per-feed-cadence with conditional GET; runs items through 4-LLM council relevance filter before the worker |
 | Manual / Claude Code | `worker.py --add <DOI \| arXiv ID \| URL>`, or via the `add-paper` skill |
 
 All three converge on the same `_process_paper` pipeline: classify → dedup (against glean's index) → quick-add to glean → strip noise (abstract, bogus pages) → fetch PDF → supersession check → inventory regen.
@@ -16,11 +16,12 @@ If DOI extraction succeeds but CrossRef verification temporarily 404s, the worke
 
 ## Relevance filter
 
-For RSS items and any future source that needs filtering, three LLMs vote in parallel:
+For RSS items and any future source that needs filtering, four LLMs vote in parallel (the "council"):
 
 - Claude (Sonnet/Haiku) via `claude --print` (Max subscription)
 - Codex via `codex exec` (OpenAI subscription)
 - Gemini via `gemini --prompt` (Google account)
+- Grok via `grok -p` (xAI / local ~/.grok CLI, sandboxed read-only)
 
 Majority wins. Ties / save-vs-skip disagreements demote to `maybe` for human review. The filter reads two profile files:
 
@@ -40,8 +41,11 @@ retry_queue.py         delayed re-check queue for not-yet-indexed DOIs
 publishers.json        URL→DOI patterns (data-driven, editable)
 inventory.py           regenerate library_publishers.md
 build_interests.py     regenerate interests.md from library
-relevance_filter.py    3-LLM consensus classifier
-nnw_reader.py          poll NNW DB → filter → worker
+relevance_filter.py    4-LLM (claude+codex+gemini+grok) consensus classifier
+routing.py             shared save/maybe/skip + journal name helpers (used by poller)
+custom_poller.py       active direct RSS poller (feeds.json + conditional GET + cadence)
+cadence.py             per-feed poll cadence learning
+feeds.json             list of monitored journal RSS/Atom feeds (edit freely)
 decisions.py           user-decision capture (CLI: accept / reject / show)
 eval_filter.py         labeled-set evaluation harness for the filter
 recover_state.py       rebuild feed_state.json from live feed contents

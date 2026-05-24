@@ -1,19 +1,16 @@
-"""Custom RSS poller — alternative to the NNW-driven path.
+"""Direct RSS/Atom poller for journal feeds (the active production path).
 
-Polls journal feeds directly with conditional-GET (If-Modified-Since /
-If-None-Match), per-feed learned cadence, and natural sleep tolerance.
+Polls the feeds listed in feeds.json using conditional GET (If-Modified-Since /
+If-None-Match), per-feed learned cadence from observed publication history,
+and natural catch-up after sleep/wake.
 
 Usage:
-    custom_poller.py --tick               # poll feeds whose next_poll_at is past
-    custom_poller.py --bootstrap          # seed feeds.json from NNW DB
-    custom_poller.py --status             # show per-feed schedule + last poll
-    custom_poller.py --learn-cadence      # rebuild per-feed cadence from history
+    custom_poller.py --tick               # normal launchd-driven poll
+    custom_poller.py --status             # show per-feed schedule + next poll time
+    custom_poller.py --learn-cadence      # recompute cadence from feed_state.json history
 
-Sleep tolerance: launchd fires the tick on a frequent schedule (default 5
-min). On wake from sleep, launchd coalesces missed firings into a single
-fire. The tick polls every feed whose `next_poll_at` is in the past, so a
-laptop that slept past several scheduled times catches up on the first wake-
-tick — no special-case logic needed.
+To initially populate feeds.json, create it by hand (see the example in the repo
+or run the poller and it will error with guidance).
 """
 from __future__ import annotations
 
@@ -31,16 +28,14 @@ from typing import Optional
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from cadence import (
-    cadence_from_nnw_db, cadence_from_timestamps, humanize,
+    cadence_from_timestamps, humanize,
     DEFAULT_MIN, DEFAULT_MAX, DEFAULT_FALLBACK,
 )
 from relevance_filter import PaperMeta, Verdict, classify_paper
 from resolver import normalize_identifier, crossref_metadata
 import digest_state
 import pdf_backlog
-from nnw_reader import (
-    route_save, route_maybe, route_skip, NNW_DB, _journal_from_feed,
-)
+from routing import journal_from_feed, route_save, route_maybe, route_skip
 
 TOOL_DIR = os.path.dirname(os.path.abspath(__file__))
 FEEDS_PATH = os.path.join(TOOL_DIR, 'feeds.json')
@@ -69,7 +64,9 @@ def _log(msg: str):
 def load_feeds() -> list[dict]:
     if not os.path.exists(FEEDS_PATH):
         raise FileNotFoundError(
-            f'{FEEDS_PATH} missing. Run with --bootstrap to seed from NNW.')
+            f'{FEEDS_PATH} is missing. Create it manually with your list of '
+            'journal RSS/Atom feed URLs (see the example structure in the '
+            'repository).')
     with open(FEEDS_PATH) as f:
         return json.load(f)['feeds']
 
@@ -88,46 +85,16 @@ def save_state(state: dict):
     os.replace(tmp, STATE_PATH)
 
 
-# ---------- bootstrap from NNW ----------
-
-def bootstrap_from_nnw():
-    """Seed feeds.json from feeds present in NNW's iCloud DB."""
-    import sqlite3
-    conn = sqlite3.connect(f'file:{NNW_DB}?mode=ro&immutable=1', uri=True)
-    rows = conn.execute(
-        'SELECT DISTINCT feedID FROM articles ORDER BY feedID').fetchall()
-    conn.close()
-    feeds = []
-    for (url,) in rows:
-        feeds.append({
-            'url': url,
-            'journal': _journal_from_feed(url) or '',
-            # Bounds (override per feed if you have specific knowledge)
-            'min_poll_interval_s': DEFAULT_MIN,
-            'max_poll_interval_s': DEFAULT_MAX,
-        })
-    payload = {
-        'description': ('List of journal RSS/Atom feeds the custom poller '
-                        'monitors. Edit freely; one entry per feed.'),
-        'feeds': feeds,
-    }
-    with open(FEEDS_PATH, 'w') as f:
-        json.dump(payload, f, indent=2)
-    print(f'Wrote {FEEDS_PATH} with {len(feeds)} feeds (seeded from NNW).')
-
-
 def learn_cadence_for(feed: dict, fs: dict) -> float:
-    """Choose cadence for next poll. Prefer our own observation history;
-    fall back to NNW's snapshot for cold start."""
+    """Choose cadence for next poll from our own observation history in
+    feed_state.json. Falls back to a conservative default on first run."""
     min_s = feed.get('min_poll_interval_s', DEFAULT_MIN)
     max_s = feed.get('max_poll_interval_s', DEFAULT_MAX)
     history = fs.get('publication_timestamps') or []
     if len(history) >= 4:
         return cadence_from_timestamps(
             history, min_s=min_s, max_s=max_s, fallback_s=DEFAULT_FALLBACK)
-    return cadence_from_nnw_db(
-        feed['url'], NNW_DB, min_s=min_s, max_s=max_s,
-        fallback_s=DEFAULT_FALLBACK)
+    return DEFAULT_FALLBACK
 
 
 # ---------- HTTP poll ----------
@@ -204,7 +171,7 @@ def entry_to_paper_meta(entry, feed_meta: dict,
     abstract = re.sub(r'\s+', ' ', abstract).strip()
 
     doi = extract_doi_from_entry(entry)
-    journal = feed_meta.get('journal') or _journal_from_feed(feed_meta['url'])
+    journal = feed_meta.get('journal') or journal_from_feed(feed_meta['url'])
 
     if enrich and doi and (not abstract or not authors or not journal):
         cr = crossref_metadata(doi)
@@ -231,7 +198,7 @@ def _entry_pub_ts(entry) -> Optional[float]:
     return None
 
 
-# ---------- routing (reuses nnw_reader's helpers) ----------
+# ---------- routing ----------
 
 def _digest_rss(meta: PaperMeta, doi: str, status: str, art_url: str,
                 verdict: Optional[Verdict] = None, detail: str = '') -> None:
@@ -278,13 +245,7 @@ def _route(meta: PaperMeta, doi: str, verdict: Verdict, art_url: str,
                 _log(f'WARN: pdf_backlog.add (rss) failed: {e}')
         return 'save' if ok else 'save_failed'
     if verdict.decision == 'maybe':
-        # route_maybe wants a NNWArticle-shaped object — we synthesize a
-        # minimal one with just the fields the function reads.
-        class _Stub: pass
-        stub = _Stub()
-        stub.url = art_url
-        stub.external_url = art_url
-        route_maybe(stub, meta, verdict)
+        route_maybe(meta, verdict, art_url)
         _digest_rss(meta, doi, 'maybe', art_url, verdict)
         return 'maybe'
     route_skip(meta, verdict)
@@ -520,8 +481,6 @@ def main():
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument('--tick', action='store_true',
                    help='poll any feed whose next_poll_at is past')
-    g.add_argument('--bootstrap', action='store_true',
-                   help='seed feeds.json from NNW DB')
     g.add_argument('--status', action='store_true',
                    help='show per-feed schedule')
     g.add_argument('--learn-cadence', action='store_true',
@@ -541,9 +500,7 @@ def main():
                          '(useful when only debugging RSS).')
     args = ap.parse_args()
 
-    if args.bootstrap:
-        bootstrap_from_nnw()
-    elif args.status:
+    if args.status:
         show_status()
     elif args.learn_cadence:
         cmd_learn_cadence(args)

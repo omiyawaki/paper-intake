@@ -1,7 +1,7 @@
 """Parse and mutate review_queue.md.
 
-The worker writes "maybe" verdicts to this Markdown file via
-nnw_reader.route_maybe. Each entry looks like:
+The RSS poller writes "maybe" verdicts to this Markdown file via
+routing.route_maybe. Each entry looks like:
 
     ## <title>
 

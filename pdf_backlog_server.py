@@ -1179,9 +1179,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         synthetic noise polluting the few-shot examples.
 
         We source filter context from the review-queue entry directly —
-        the legacy lookup_filter_verdict() relies on nnw_processed.json
-        which custom_poller never populated, so it always returned None
-        and the loop silently never closed.
+        (no prior filter verdict lookup is performed for modern RSS items;
+        the review-queue entry itself contains the reasoning).
         """
         if not entry:
             return False
