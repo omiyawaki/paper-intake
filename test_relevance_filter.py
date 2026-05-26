@@ -108,11 +108,41 @@ def test_claude_haiku_runs_when_default_pmode_state_is_unavailable(
     assert result.model == "haiku"
 
 
-def test_grok_invocation_uses_headless_plain_classifier_flags(monkeypatch):
+def test_grok_invocation_uses_neutral_cwd_and_json_classifier_flags(monkeypatch):
     calls = []
 
     def fake_run(cmd, capture_output, text, timeout):
         calls.append(cmd)
+        payload = {
+            "text": json.dumps(
+                {
+                    "decision": "skip",
+                    "confidence": "high",
+                    "reason": "test",
+                }
+            )
+        }
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
+
+    monkeypatch.setenv("PAPER_INTAKE_GROK_CWD", "/tmp/paper-intake-grok-test")
+    monkeypatch.setattr(rf.subprocess, "run", fake_run)
+
+    result = rf.classify_with_grok("prompt")
+
+    assert result.backend == "grok"
+    assert calls[0][calls[0].index("--output-format") + 1] == "json"
+    assert calls[0][calls[0].index("--cwd") + 1] == "/tmp/paper-intake-grok-test"
+    assert "--verbatim" in calls[0]
+    assert "--no-plan" in calls[0]
+
+
+def test_grok_retries_plain_output_when_json_wrapper_has_empty_text(monkeypatch):
+    calls = []
+
+    def fake_run(cmd, capture_output, text, timeout):
+        calls.append(cmd)
+        if "--output-format" in cmd and cmd[cmd.index("--output-format") + 1] == "json":
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"text": ""}), "")
         return subprocess.CompletedProcess(
             cmd,
             0,
@@ -131,40 +161,8 @@ def test_grok_invocation_uses_headless_plain_classifier_flags(monkeypatch):
     result = rf.classify_with_grok("prompt")
 
     assert result.backend == "grok"
-    assert calls[0][calls[0].index("--output-format") + 1] == "plain"
-    assert "--verbatim" in calls[0]
-    assert "--no-plan" in calls[0]
-
-
-def test_grok_retries_json_output_when_plain_has_no_json(monkeypatch):
-    calls = []
-
-    def fake_run(cmd, capture_output, text, timeout):
-        calls.append(cmd)
-        if "--output-format" in cmd and cmd[cmd.index("--output-format") + 1] == "plain":
-            return subprocess.CompletedProcess(cmd, 0, "", "")
-        return subprocess.CompletedProcess(
-            cmd,
-            0,
-            json.dumps({
-                "text": json.dumps(
-                    {
-                        "decision": "skip",
-                        "confidence": "high",
-                        "reason": "test",
-                    }
-                )
-            }),
-            "",
-        )
-
-    monkeypatch.setattr(rf.subprocess, "run", fake_run)
-
-    result = rf.classify_with_grok("prompt")
-
-    assert result.backend == "grok"
     assert len(calls) == 2
-    assert calls[1][calls[1].index("--output-format") + 1] == "json"
+    assert calls[1][calls[1].index("--output-format") + 1] == "plain"
 
 
 def test_codex_retries_with_fallback_model_when_cli_requires_newer_version(monkeypatch):

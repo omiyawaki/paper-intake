@@ -144,6 +144,10 @@ def _codex_error_preview(text: str) -> str:
     return (text or '').strip()[:500]
 
 
+def _grok_cwd() -> str:
+    return os.environ.get('PAPER_INTAKE_GROK_CWD') or tempfile.gettempdir()
+
+
 # ---------- prompt construction ----------
 
 PROMPT_TEMPLATE = """You are a relevance filter for the academic paper library \
@@ -438,6 +442,7 @@ def classify_with_grok(prompt: str, model: Optional[str] = None,
             '--output-format', output_format,
             '--verbatim',
             '--no-plan',
+            '--cwd', _grok_cwd(),
             '--sandbox', 'read-only',
             '--disallowed-tools', disallowed,
             '--no-subagents',
@@ -449,26 +454,26 @@ def classify_with_grok(prompt: str, model: Optional[str] = None,
         return subprocess.run(cmd, capture_output=True, text=True,
                               timeout=timeout)
 
-    r = _run('plain')
+    r = _run('json')
     if r.returncode != 0:
         raise RuntimeError(f'grok failed: {r.stderr.strip()[:300]}')
-    text = r.stdout
+
+    try:
+        wrapper = json.loads(r.stdout)
+        if isinstance(wrapper, dict):
+            text = wrapper.get('text') or ''
+        else:
+            text = r.stdout
+    except json.JSONDecodeError:
+        text = r.stdout
 
     try:
         data = _parse_verdict_json(text)
     except ValueError:
-        r = _run('json')
+        r = _run('plain')
         if r.returncode != 0:
             raise RuntimeError(f'grok failed: {r.stderr.strip()[:300]}')
-
-        try:
-            wrapper = json.loads(r.stdout)
-            if isinstance(wrapper, dict):
-                text = wrapper.get('text') or ''
-            else:
-                text = r.stdout
-        except json.JSONDecodeError:
-            text = r.stdout
+        text = r.stdout
         data = _parse_verdict_json(text)
 
     latency = time.time() - t0
