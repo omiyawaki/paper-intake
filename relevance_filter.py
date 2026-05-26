@@ -65,6 +65,75 @@ class Verdict:
     latency_s: float = 0.0
 
 
+class BackendUnavailable(RuntimeError):
+    """Expected backend unavailability that should not be treated as a fault."""
+
+
+def _is_claude_usage_credit_error(text: str) -> bool:
+    t = (text or '').lower()
+    return (
+        'usage credits are required' in t
+        or 'request rejected (429)' in t
+    )
+
+
+def _claude_state_path() -> str:
+    return (
+        os.environ.get('PAPER_INTAKE_CLAUDE_STATE')
+        or os.environ.get('LLM_HEARTBEAT_CLAUDE_STATE')
+        or os.path.join(
+            os.path.expanduser('~'),
+            'Library',
+            'Application Support',
+            'llm-auth-mm',
+            'claude-pmode.state',
+        )
+    )
+
+
+def _claude_state_max_age_s() -> int:
+    try:
+        return int(os.environ.get('PAPER_INTAKE_CLAUDE_STATE_MAX_AGE_S',
+                                  '129600'))
+    except ValueError:
+        return 129600
+
+
+def _claude_state_says_pmode_unavailable() -> bool:
+    path = _claude_state_path()
+    try:
+        if time.time() - os.path.getmtime(path) > _claude_state_max_age_s():
+            return False
+        data: dict[str, str] = {}
+        with open(path) as f:
+            for line in f:
+                if '=' not in line:
+                    continue
+                key, value = line.rstrip('\n').split('=', 1)
+                data[key] = value
+    except OSError:
+        return False
+    return data.get('status') == 'unavailable'
+
+
+def _codex_requires_newer_cli(text: str) -> bool:
+    return 'requires a newer version of Codex' in (text or '')
+
+
+def _subprocess_output(r: subprocess.CompletedProcess) -> str:
+    return '\n'.join(part for part in (r.stderr, r.stdout) if part).strip()
+
+
+def _codex_error_preview(text: str) -> str:
+    lines = [
+        line for line in (text or '').splitlines()
+        if 'ERROR' in line or 'requires a newer version of Codex' in line
+    ]
+    if lines:
+        return '\n'.join(lines[-4:])[:500]
+    return (text or '').strip()[:500]
+
+
 # ---------- prompt construction ----------
 
 PROMPT_TEMPLATE = """You are a relevance filter for the academic paper library \
@@ -193,6 +262,11 @@ def _parse_verdict_json(s: str) -> dict:
 
 def classify_with_claude(prompt: str, model: str = 'haiku',
                          timeout: int = 90) -> Verdict:
+    if _claude_state_says_pmode_unavailable():
+        raise BackendUnavailable(
+            'p-mode unavailable on current subscription '
+            '(cached heartbeat state)'
+        )
     t0 = time.time()
     schema_json = json.dumps(VERDICT_SCHEMA)
     r = subprocess.run(
@@ -205,7 +279,13 @@ def classify_with_claude(prompt: str, model: str = 'haiku',
     )
     latency = time.time() - t0
     if r.returncode != 0:
-        raise RuntimeError(f'claude failed: {r.stderr.strip()[:300]}')
+        err = (r.stderr or r.stdout).strip()
+        if _is_claude_usage_credit_error(err):
+            raise BackendUnavailable(
+                'p-mode unavailable on current subscription '
+                '(usage credits required)'
+            )
+        raise RuntimeError(f'claude failed: {err[:300]}')
     # With --output-format json + --json-schema, claude returns a wrapper
     # object whose `structured_output` field holds the schema-validated
     # response. The `result` field is empty in that mode.
@@ -264,39 +344,62 @@ def classify_with_gemini(prompt: str, model: Optional[str] = None,
 def classify_with_codex(prompt: str, model: Optional[str] = None,
                         timeout: int = 120) -> Verdict:
     t0 = time.time()
-    cmd = ['codex', 'exec', '--skip-git-repo-check',
-           '--sandbox', 'read-only',
-           '--dangerously-bypass-approvals-and-sandbox']
-    if model:
-        cmd += ['-m', model]
+    base_cmd = ['codex', 'exec', '--skip-git-repo-check',
+                '--sandbox', 'read-only',
+                '--dangerously-bypass-approvals-and-sandbox']
+    fallback_model = os.environ.get('PAPER_INTAKE_CODEX_FALLBACK_MODEL',
+                                    'gpt-5.4').strip()
     # Schema file
     with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as f:
         json.dump(VERDICT_SCHEMA, f)
         schema_path = f.name
     # Output last-message file
     out_path = schema_path.replace('.json', '.out')
-    cmd += ['--output-schema', schema_path, '--output-last-message', out_path]
+    used_model = model
+
+    def _cmd_for(model_name: Optional[str]) -> list[str]:
+        cmd = list(base_cmd)
+        if model_name:
+            cmd += ['-m', model_name]
+        return cmd + ['--output-schema', schema_path,
+                      '--output-last-message', out_path]
+
     try:
+        cmd = _cmd_for(model)
         r = subprocess.run(cmd, input=prompt, capture_output=True,
                            text=True, timeout=timeout)
-    finally:
+        if (
+            r.returncode != 0
+            and model is None
+            and fallback_model
+            and _codex_requires_newer_cli(_subprocess_output(r))
+        ):
+            used_model = fallback_model
+            r = subprocess.run(_cmd_for(fallback_model), input=prompt,
+                               capture_output=True, text=True,
+                               timeout=timeout)
+
+        latency = time.time() - t0
+        if r.returncode != 0:
+            raise RuntimeError(
+                f'codex failed: {_codex_error_preview(_subprocess_output(r))}'
+            )
         try:
-            os.unlink(schema_path)
+            with open(out_path) as f:
+                text = f.read()
         except Exception:
-            pass
-    latency = time.time() - t0
-    if r.returncode != 0:
-        raise RuntimeError(f'codex failed: {r.stderr.strip()[:300]}')
-    try:
-        with open(out_path) as f:
-            text = f.read()
-        os.unlink(out_path)
-    except Exception:
-        text = r.stdout
+            text = r.stdout
+    finally:
+        for path in (schema_path, out_path):
+            try:
+                os.unlink(path)
+            except Exception:
+                pass
     data = _parse_verdict_json(text)
     return Verdict(
         decision=data['decision'], confidence=data['confidence'],
-        reason=data['reason'], backend='codex', model=model or 'default',
+        reason=data['reason'], backend='codex',
+        model=used_model or 'default',
         latency_s=round(latency, 2),
     )
 
@@ -315,29 +418,44 @@ def classify_with_grok(prompt: str, model: Optional[str] = None,
         'Agent,run_terminal_cmd,web_search,web_fetch,search_replace,'
         'read_file,list_dir,grep,write_file,edit_file'
     )
-    cmd = [
-        'grok', '-p', prompt,
-        '--output-format', 'json',
-        '--sandbox', 'read-only',
-        '--disallowed-tools', disallowed,
-        '--no-subagents',
-        '--no-memory',
-        '--disable-web-search',
-    ]
-    if model:
-        cmd += ['-m', model]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    latency = time.time() - t0
+
+    def _run(output_format: str) -> subprocess.CompletedProcess:
+        cmd = [
+            'grok', '-p', prompt,
+            '--output-format', output_format,
+            '--verbatim',
+            '--no-plan',
+            '--sandbox', 'read-only',
+            '--disallowed-tools', disallowed,
+            '--no-subagents',
+            '--no-memory',
+            '--disable-web-search',
+        ]
+        if model:
+            cmd += ['-m', model]
+        return subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=timeout)
+
+    r = _run('json')
     if r.returncode != 0:
         raise RuntimeError(f'grok failed: {r.stderr.strip()[:300]}')
+
     try:
         wrapper = json.loads(r.stdout)
         if isinstance(wrapper, dict):
-            text = wrapper.get('text', r.stdout)
+            text = wrapper.get('text') or ''
         else:
             text = r.stdout
     except json.JSONDecodeError:
         text = r.stdout
+
+    if not text.strip():
+        r = _run('plain')
+        if r.returncode != 0:
+            raise RuntimeError(f'grok failed: {r.stderr.strip()[:300]}')
+        text = r.stdout
+
+    latency = time.time() - t0
     data = _parse_verdict_json(text)
     return Verdict(
         decision=data['decision'], confidence=data['confidence'],
@@ -382,9 +500,12 @@ def reconcile(*verdicts: Verdict) -> Verdict:
     winners = [d for d, c in counts.items() if c == top_count]
 
     def _detail(prefix: str, conf: str, decision: str) -> str:
+        votes = ', '.join(
+            f'{v.backend}={v.decision}/{v.confidence}' for v in verdicts
+        )
         parts = [f'{v.backend}({v.decision},{v.confidence}): {v.reason}'
                  for v in verdicts]
-        return f'{prefix} | ' + ' || '.join(parts)
+        return f'{prefix}; votes: {votes} | ' + ' || '.join(parts)
 
     if top_count == len(verdicts):
         # Unanimous.
@@ -440,6 +561,8 @@ def classify_paper(meta: PaperMeta, backend: str = 'consensus',
                 for b, fut in futs.items():
                     try:
                         verdicts.append(fut.result())
+                    except BackendUnavailable as e:
+                        sys.stderr.write(f'INFO: {b} backend skipped: {e}\n')
                     except Exception as e:
                         sys.stderr.write(f'WARN: {b} backend failed: {e}\n')
         else:
@@ -447,6 +570,8 @@ def classify_paper(meta: PaperMeta, backend: str = 'consensus',
             for b, fn in _BACKEND_FNS.items():
                 try:
                     verdicts.append(fn(prompt, model))
+                except BackendUnavailable as e:
+                    sys.stderr.write(f'INFO: {b} backend skipped: {e}\n')
                 except Exception as e:
                     sys.stderr.write(f'WARN: {b} backend failed: {e}\n')
         if not verdicts:
