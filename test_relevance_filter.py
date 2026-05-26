@@ -65,7 +65,7 @@ def test_consensus_logs_expected_backend_unavailable_as_skip(monkeypatch, capsys
     assert "WARN: claude backend failed" not in err
 
 
-def test_claude_skips_when_heartbeat_state_marks_pmode_unavailable(
+def test_claude_non_haiku_skips_when_heartbeat_state_marks_pmode_unavailable(
     tmp_path, monkeypatch
 ):
     state = tmp_path / "claude-pmode.state"
@@ -78,41 +78,41 @@ def test_claude_skips_when_heartbeat_state_marks_pmode_unavailable(
     monkeypatch.setattr(rf.subprocess, "run", fail_run)
 
     with pytest.raises(rf.BackendUnavailable):
-        rf.classify_with_claude("prompt")
+        rf.classify_with_claude("prompt", model="sonnet")
 
 
-def test_grok_invocation_uses_headless_json_classifier_flags(monkeypatch):
-    calls = []
+def test_claude_haiku_runs_when_default_pmode_state_is_unavailable(
+    tmp_path, monkeypatch
+):
+    state = tmp_path / "claude-pmode.state"
+    state.write_text("status=unavailable\nreason=usage_credits_required\n")
+    monkeypatch.setenv("PAPER_INTAKE_CLAUDE_STATE", str(state))
 
-    def fake_run(cmd, capture_output, text, timeout):
-        calls.append(cmd)
+    def fake_run(cmd, input, capture_output, text, timeout):
+        assert "--model" in cmd
+        assert cmd[cmd.index("--model") + 1] == "haiku"
         payload = {
-            "text": json.dumps(
-                {
-                    "decision": "skip",
-                    "confidence": "high",
-                    "reason": "test",
-                }
-            )
+            "structured_output": {
+                "decision": "save",
+                "confidence": "high",
+                "reason": "test",
+            }
         }
         return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
 
     monkeypatch.setattr(rf.subprocess, "run", fake_run)
 
-    result = rf.classify_with_grok("prompt")
+    result = rf.classify_with_claude("prompt", model="haiku")
 
-    assert result.backend == "grok"
-    assert "--verbatim" in calls[0]
-    assert "--no-plan" in calls[0]
+    assert result.backend == "claude"
+    assert result.model == "haiku"
 
 
-def test_grok_retries_plain_output_when_json_wrapper_has_empty_text(monkeypatch):
+def test_grok_invocation_uses_headless_plain_classifier_flags(monkeypatch):
     calls = []
 
     def fake_run(cmd, capture_output, text, timeout):
         calls.append(cmd)
-        if "--output-format" in cmd and cmd[cmd.index("--output-format") + 1] == "json":
-            return subprocess.CompletedProcess(cmd, 0, json.dumps({"text": ""}), "")
         return subprocess.CompletedProcess(
             cmd,
             0,
@@ -131,8 +131,40 @@ def test_grok_retries_plain_output_when_json_wrapper_has_empty_text(monkeypatch)
     result = rf.classify_with_grok("prompt")
 
     assert result.backend == "grok"
+    assert calls[0][calls[0].index("--output-format") + 1] == "plain"
+    assert "--verbatim" in calls[0]
+    assert "--no-plan" in calls[0]
+
+
+def test_grok_retries_json_output_when_plain_has_no_json(monkeypatch):
+    calls = []
+
+    def fake_run(cmd, capture_output, text, timeout):
+        calls.append(cmd)
+        if "--output-format" in cmd and cmd[cmd.index("--output-format") + 1] == "plain":
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            json.dumps({
+                "text": json.dumps(
+                    {
+                        "decision": "skip",
+                        "confidence": "high",
+                        "reason": "test",
+                    }
+                )
+            }),
+            "",
+        )
+
+    monkeypatch.setattr(rf.subprocess, "run", fake_run)
+
+    result = rf.classify_with_grok("prompt")
+
+    assert result.backend == "grok"
     assert len(calls) == 2
-    assert calls[1][calls[1].index("--output-format") + 1] == "plain"
+    assert calls[1][calls[1].index("--output-format") + 1] == "json"
 
 
 def test_codex_retries_with_fallback_model_when_cli_requires_newer_version(monkeypatch):

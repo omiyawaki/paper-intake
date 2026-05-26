@@ -116,6 +116,16 @@ def _claude_state_says_pmode_unavailable() -> bool:
     return data.get('status') == 'unavailable'
 
 
+def _claude_model_allowed_when_pmode_unavailable(model: str) -> bool:
+    raw = os.environ.get(
+        'PAPER_INTAKE_CLAUDE_MODELS_ALLOWED_WHEN_PMODE_UNAVAILABLE',
+        'haiku',
+    )
+    model_key = (model or '').strip().lower()
+    allowed = [m.strip().lower() for m in raw.split(',') if m.strip()]
+    return any(m == model_key or m in model_key for m in allowed)
+
+
 def _codex_requires_newer_cli(text: str) -> bool:
     return 'requires a newer version of Codex' in (text or '')
 
@@ -262,10 +272,13 @@ def _parse_verdict_json(s: str) -> dict:
 
 def classify_with_claude(prompt: str, model: str = 'haiku',
                          timeout: int = 90) -> Verdict:
-    if _claude_state_says_pmode_unavailable():
+    if (
+        _claude_state_says_pmode_unavailable()
+        and not _claude_model_allowed_when_pmode_unavailable(model)
+    ):
         raise BackendUnavailable(
             'p-mode unavailable on current subscription '
-            '(cached heartbeat state)'
+            f'for model {model!r} (cached heartbeat state)'
         )
     t0 = time.time()
     schema_json = json.dumps(VERDICT_SCHEMA)
@@ -436,27 +449,29 @@ def classify_with_grok(prompt: str, model: Optional[str] = None,
         return subprocess.run(cmd, capture_output=True, text=True,
                               timeout=timeout)
 
-    r = _run('json')
+    r = _run('plain')
     if r.returncode != 0:
         raise RuntimeError(f'grok failed: {r.stderr.strip()[:300]}')
+    text = r.stdout
 
     try:
-        wrapper = json.loads(r.stdout)
-        if isinstance(wrapper, dict):
-            text = wrapper.get('text') or ''
-        else:
-            text = r.stdout
-    except json.JSONDecodeError:
-        text = r.stdout
-
-    if not text.strip():
-        r = _run('plain')
+        data = _parse_verdict_json(text)
+    except ValueError:
+        r = _run('json')
         if r.returncode != 0:
             raise RuntimeError(f'grok failed: {r.stderr.strip()[:300]}')
-        text = r.stdout
+
+        try:
+            wrapper = json.loads(r.stdout)
+            if isinstance(wrapper, dict):
+                text = wrapper.get('text') or ''
+            else:
+                text = r.stdout
+        except json.JSONDecodeError:
+            text = r.stdout
+        data = _parse_verdict_json(text)
 
     latency = time.time() - t0
-    data = _parse_verdict_json(text)
     return Verdict(
         decision=data['decision'], confidence=data['confidence'],
         reason=data['reason'], backend='grok', model=model or 'default',
