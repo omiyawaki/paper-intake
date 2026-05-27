@@ -110,6 +110,13 @@ def build_candidates(doi: str, publisher_url: str) -> list[Candidate]:
             f'https://{host}/doi/pdf/{doi}',
         ))
 
+    # ScienceDirect / Elsevier (10.1016): DOI redirects expose a PII
+    # (Publisher Item Identifier) that can be turned into the pdfft
+    # endpoint. Route through a browser-style download because
+    # ScienceDirect often Cloudflare-challenges request-API fetches.
+    if prefix == '10.1016':
+        out.extend(_sciencedirect_pdf_candidates(doi, publisher_url))
+
     # Annual Reviews / Atypon (10.1146): landing at /doi/<doi>, PDF at
     # /doi/pdf/<doi>?download=true. The download=true query forces the
     # Atypon endpoint to serve application/pdf directly instead of the
@@ -344,6 +351,48 @@ def _crossref_link_candidates(doi: str) -> list[Candidate]:
         if link.get('content-type') == 'application/pdf':
             out.append(Candidate('crossref-link', landing, link['URL']))
     return out
+
+
+def _extract_sciencedirect_pii(url: str) -> Optional[str]:
+    decoded = urllib.parse.unquote(url or '')
+    patterns = [
+        r'/science/article/pii/([A-Za-z0-9]+)',
+        r'/retrieve/pii/([A-Za-z0-9]+)',
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, decoded)
+        if match:
+            return match.group(1)
+    return None
+
+
+def _elsevier_landing_url(doi: str) -> Optional[str]:
+    url = f'https://doi.org/{urllib.parse.quote(doi, safe="/")}'
+    try:
+        req = urllib.request.Request(url, headers={'User-Agent': SAFARI_UA})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.geturl()
+    except Exception:
+        return None
+
+
+def _sciencedirect_pdf_candidates(doi: str, publisher_url: str) -> list[Candidate]:
+    landing = publisher_url
+    pii = _extract_sciencedirect_pii(publisher_url)
+    if not pii:
+        resolved = _elsevier_landing_url(doi)
+        if resolved:
+            landing = resolved
+            pii = _extract_sciencedirect_pii(resolved)
+    if not pii:
+        return []
+    article = f'https://www.sciencedirect.com/science/article/pii/{pii}'
+    return [Candidate(
+        'sciencedirect-pdfft',
+        landing or article,
+        f'{article}/pdfft?isDTMRedir=true&download=true',
+        via_download=True,
+    )]
 
 
 # ---------- headless Chromium fetcher ----------

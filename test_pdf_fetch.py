@@ -48,3 +48,50 @@ def test_build_candidates_includes_essoar_pdf_for_preprint_doi():
             "https://essopenarchive.org/doi/pdf/10.22541/essoar.15002298/v1",
         )
     ]
+
+
+def test_build_candidates_includes_sciencedirect_pdf_for_pii_url(monkeypatch):
+    monkeypatch.setattr(pdf_fetch, "_unpaywall_pdf_candidates", lambda doi: [])
+    monkeypatch.setattr(pdf_fetch, "_openalex_pdf_candidates", lambda doi: [])
+    monkeypatch.setattr(pdf_fetch, "_europepmc_pdf_candidates", lambda doi: [])
+    monkeypatch.setattr(pdf_fetch, "_crossref_link_candidates", lambda doi: [])
+
+    candidates = pdf_fetch.build_candidates(
+        "10.1016/j.ijthermalsci.2026.110971",
+        "https://www.sciencedirect.com/science/article/pii/S1290072926003157?via%3Dihub",
+    )
+
+    assert [
+        (candidate.label, candidate.landing_url, candidate.pdf_url, candidate.via_download)
+        for candidate in candidates
+    ][:1] == [
+        (
+            "sciencedirect-pdfft",
+            "https://www.sciencedirect.com/science/article/pii/S1290072926003157?via%3Dihub",
+            "https://www.sciencedirect.com/science/article/pii/S1290072926003157/pdfft?isDTMRedir=true&download=true",
+            True,
+        )
+    ]
+
+
+def test_build_candidates_resolves_sciencedirect_pii_from_doi(monkeypatch):
+    monkeypatch.setattr(pdf_fetch, "_unpaywall_pdf_candidates", lambda doi: [])
+    monkeypatch.setattr(pdf_fetch, "_openalex_pdf_candidates", lambda doi: [])
+    monkeypatch.setattr(pdf_fetch, "_europepmc_pdf_candidates", lambda doi: [])
+    monkeypatch.setattr(pdf_fetch, "_crossref_link_candidates", lambda doi: [])
+    monkeypatch.setattr(
+        pdf_fetch,
+        "_elsevier_landing_url",
+        lambda doi: "https://linkinghub.elsevier.com/retrieve/pii/S1290072926003157",
+    )
+
+    candidates = pdf_fetch.build_candidates(
+        "10.1016/j.ijthermalsci.2026.110971",
+        "https://doi.org/10.1016/j.ijthermalsci.2026.110971",
+    )
+
+    assert candidates[0].label == "sciencedirect-pdfft"
+    assert candidates[0].pdf_url == (
+        "https://www.sciencedirect.com/science/article/pii/"
+        "S1290072926003157/pdfft?isDTMRedir=true&download=true"
+    )
