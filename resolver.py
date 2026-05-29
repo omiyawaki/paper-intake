@@ -83,6 +83,25 @@ def _clean(s: str) -> str:
     return re.sub(r'\s+', ' ', s.replace('\u00a0', ' ')).strip()
 
 
+def strip_markup(text: str) -> str:
+    """Remove HTML/XML markup (e.g. <scp>, <jats:p>, <i>, <sub>) from titles
+    or abstracts coming from Crossref, publisher JATS deposits, etc.
+    Also performs entity unescaping, NBSP normalization, and whitespace
+    collapse. This is the single place that protects against <scp> and
+    similar pollution leaking into Glean records.
+    """
+    if not text:
+        return ""
+    import html
+    # Strip any XML/HTML tags (non-greedy, handles <scp>North Atlantic</scp> etc.)
+    text = re.sub(r'<[^>]+>', ' ', text)
+    # Unescape entities (&#39; → ', &amp; → &, etc.)
+    text = html.unescape(text)
+    # Normalize NBSP + collapse all whitespace runs
+    text = re.sub(r'\s+', ' ', text.replace('\u00a0', ' ')).strip()
+    return text
+
+
 # ---------- classification ----------
 
 # Hosts whose URLs always point to non-paper artifacts (conference abstracts,
@@ -415,11 +434,12 @@ def crossref_metadata(doi: str, timeout: float = 10.0) -> Optional[dict]:
             authors.append(f"{family}, {given}".rstrip(', '))
     if not title:
         return None
-    abstract = msg.get('abstract') or ''
-    # CrossRef abstracts come as JATS XML (<jats:p>...</jats:p>). Strip tags.
-    if abstract:
-        abstract = re.sub(r'<[^>]+>', ' ', abstract)
-        abstract = re.sub(r'\s+', ' ', abstract).strip()
+
+    # Both title and abstract can contain JATS/HTML inline markup
+    # (e.g. <scp> for small-caps on acronyms from certain society journals).
+    # We now sanitize titles the same way we always did for abstracts.
+    title = strip_markup(title)
+    abstract = strip_markup(msg.get('abstract') or '')
     journal = ''
     cont = msg.get('container-title') or []
     if cont:
