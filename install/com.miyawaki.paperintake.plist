@@ -6,7 +6,8 @@
     <key>Label</key>
     <string>com.miyawaki.paperintake</string>
 
-    <!-- Runs custom_poller.py --tick on a frequent cadence. The tick polls
+    <!-- Backend-only poller, installed on work. Runs custom_poller.py --tick
+         on a frequent cadence. The tick polls
          only feeds whose next_poll_at is in the past, so per-feed cadence
          is honored regardless of how often the tick fires.
 

@@ -2,9 +2,8 @@
 """HTTP server that renders the paper_intake PDF backlog and accepts
 drag-and-drop uploads to attach PDFs.
 
-Runs as a KeepAlive LaunchAgent on mm. Binds 0.0.0.0:8765 so the email
-link works whether clicked from mm itself or any host reachable over
-LAN or Tailscale.
+Runs as a KeepAlive LaunchAgent on work. Binds 0.0.0.0:8765 so the email
+link works from any host reachable over Tailscale.
 
 Routes:
   GET  /             — rendered HTML list + drop zones

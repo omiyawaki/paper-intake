@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "files": {
+    "README.md": {
+      "audience": "internal",
+      "description": "Operational overview for Osamu and agents maintaining the local paper intake workflow."
+    },
+    "SETUP.md": {
+      "audience": "internal",
+      "description": "Local setup and maintenance notes for Osamu and agents."
+    }
+  }
+}

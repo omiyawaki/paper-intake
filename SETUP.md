@@ -1,5 +1,8 @@
 # Paper intake workflow — setup
 
+The active backend is `work`, because Union's network has journal access
+that `home` does not. `home` should not run paper_intake LaunchAgents.
+
 Two intake sources, one downstream pipeline:
 
 - **Google Scholar email alerts** — reactive (Mail rule fires worker per alert)
@@ -39,9 +42,15 @@ Two intake sources, one downstream pipeline:
   SETUP.md                 this file
 ```
 
-## RSS pipeline (custom_poller + feeds.json)
+## Backend host
 
-The installed launchd job (`com.miyawaki.paperintake.plist`) runs
+`install/install.sh` dispatches by `LocalHostName`:
+
+- `work`: installs the poller, digest, inbox watcher, and backlog server.
+- `home`: disables stale paper_intake LaunchAgents and installs no backend jobs.
+- `mb`: keeps the legacy local frontend role if that machine name is used.
+
+The installed work-side launchd job (`com.miyawaki.paperintake.plist`) runs
 `custom_poller.py --tick` every 5 minutes. The poller:
 
 1. Reads `feeds.json` (your list of journal RSS/Atom feed URLs + display names).
@@ -88,7 +97,7 @@ pip3 install playwright feedparser
 /usr/bin/python3 -m playwright install chromium
 ```
 
-## Scholar alerts: IMAP setup (one-time)
+## Scholar alerts: IMAP setup (one-time on work)
 
 Scholar alert intake polls iCloud directly via IMAP. Mail.app does not need to be open or even installed.
 
@@ -107,9 +116,9 @@ The launchd polling job runs `worker.py --scan` (via `custom_poller.py --tick`) 
 
 ## Day-to-day use
 
-### The poller runs automatically
+### The work poller runs automatically
 
-The launchd job ticks every 5 minutes and handles both RSS and Scholar alerts. Watch `worker.log` and `custom_poller.log` for activity.
+The launchd job ticks every 5 minutes on `work` and handles both RSS and Scholar alerts. Watch `worker.log` and `custom_poller.log` there for activity.
 
 ### Manual catch-up of Scholar alerts
 ```bash

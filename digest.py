@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import os
 import socket
 import subprocess
 import sys
@@ -31,11 +32,13 @@ import digest_state
 import pdf_backlog
 import retry_queue
 
-# Each machine (mb and mm) runs its own localhost server on :8765.
-# Reading mail on mb → the link opens mb's local UI (instant; uploads
-# route through iCloud to mm). Reading mail on mm → same URL opens
-# mm's own server. The email goes to both without a per-host split.
-BACKLOG_URL = 'http://localhost:8765/'
+# The backend is work-only so PDF fetches happen from Union's network.
+# Digest emails may be read on any machine, so link to work's Tailnet
+# address rather than localhost.
+BACKLOG_URL = os.environ.get(
+    'PAPER_INTAKE_BACKLOG_URL',
+    'http://work.tail5169ee.ts.net:8765/',
+)
 
 MAIL_TO = 'omiyawaki@icloud.com'
 MAIL_FROM = 'omiyawaki@icloud.com'

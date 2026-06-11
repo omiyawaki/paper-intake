@@ -1,6 +1,6 @@
 # paper_intake
 
-Automates getting academic papers into glean from multiple sources, with an LLM-based relevance filter that decides what's worth saving.
+Automates getting academic papers into glean from multiple sources, with an LLM-based relevance filter that decides what's worth saving. The active backend runs on `work` so publisher PDF fetches originate from Union's network.
 
 ## Sources
 
@@ -56,10 +56,11 @@ interests_context.md   hand-curated
 library_publishers.md  local generated DOI-prefix inventory (git-ignored)
 
 install/
-  scholar_alerts_handler.applescript  Mail rule handler source
-  com.miyawaki.paperintake.plist      launchd polling job
+  com.miyawaki.paperintake.plist      work-only launchd polling job
+  mm/*.plist                          legacy backend plists, installed on work
+  mb/*.plist                          legacy local-frontend plists for mb only
   skills/add-paper/SKILL.md           Claude Code skill
-  install.sh                          copy + activate the above
+  install.sh                          installs by host role; disables stale home jobs
 ```
 
 ## Install on a new machine
@@ -73,9 +74,11 @@ pip3 install playwright
 ```
 
 Then per `SETUP.md`:
-- Configure the Mail.app rule to call `scholar_alerts_handler.scpt` for messages from `scholaralerts-noreply@google.com`
 - Edit `interests_context.md` to your preferences
 - Generate first `interests.md`: `python3 build_interests.py --bootstrap 3`
+
+Only `work` should run the backend LaunchAgents. Running the installer on
+`home` disables stale paper-intake jobs there instead of reinstalling them.
 
 ## Known machine-specific paths
 
