@@ -255,15 +255,21 @@ def tried_for(doi: str = '', citekey: str = '') -> list[str]:
     return []
 
 
-def list_entries(tag: Optional[str] = None) -> list[dict]:
+def list_entries(
+    tag: Optional[str] = None,
+    *,
+    include_index_missing: bool = True,
+) -> list[dict]:
     """Return backlog entries sorted oldest-first.
 
     Includes durable paper_intake fetch attempts plus indexed glean
-    records that are missing a readable local attachment. A tag filter
-    applies only to records known in the glean index.
+    records that are missing a readable local attachment by default. Set
+    include_index_missing=False for the actionable paper_intake backlog
+    without the broad all-library missing-attachment inventory. A tag
+    filter applies only to records known in the glean index.
     """
-    indexed = _missing_entries_from_index(tag)
-    merged = dict(indexed)
+    indexed = _missing_entries_from_index(tag) if include_index_missing or tag else {}
+    merged = dict(indexed) if include_index_missing else {}
     for entry in _load().values():
         key = _entry_key(entry.get('doi') or '', entry.get('citekey') or '')
         if not key:
@@ -278,8 +284,15 @@ def list_entries(tag: Optional[str] = None) -> list[dict]:
     )
 
 
-def count(tag: Optional[str] = None) -> int:
-    return len(list_entries(tag=tag))
+def count(
+    tag: Optional[str] = None,
+    *,
+    include_index_missing: bool = True,
+) -> int:
+    return len(list_entries(
+        tag=tag,
+        include_index_missing=include_index_missing,
+    ))
 
 
 def citekey_for_doi(doi: str) -> str:

@@ -1103,11 +1103,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 sys.stderr.flush()
             qs = _parse_qs(parsed.query)
             tag = (qs.get('tag', ['']) or [''])[0].strip() or None
-            entries = pdf_backlog.list_entries(tag=tag)
+            scope = (qs.get('scope', ['global']) or ['global'])[0].strip().lower()
+            if scope not in ('global', 'tracked'):
+                return self._json(400, {
+                    'error': "scope must be 'global' or 'tracked'",
+                })
+            include_index_missing = scope == 'global'
+            entries = pdf_backlog.list_entries(
+                tag=tag,
+                include_index_missing=include_index_missing,
+            )
             self._json(200, {
                 'count': len(entries),
                 'entries': entries,
-                'scope': 'tag' if tag else 'global',
+                'scope': 'tag' if tag and include_index_missing else scope,
                 'tag': tag or '',
             })
         elif path == '/api/author-proposals':

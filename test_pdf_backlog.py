@@ -182,6 +182,38 @@ def test_list_entries_merges_failed_attempts_with_missing_records(monkeypatch, t
     assert entries[0]["source"] == "paper_intake"
 
 
+def test_list_entries_tracked_scope_excludes_index_only_records(monkeypatch, tmp_path):
+    backlog = tmp_path / "pdf_backlog.json"
+    index = tmp_path / "index.sqlite"
+    library = tmp_path / "glean"
+    monkeypatch.setattr(pdf_backlog, "BACKLOG_PATH", backlog)
+    monkeypatch.setattr(pdf_backlog, "GLEAN_INDEX", index)
+    monkeypatch.setattr(pdf_backlog, "GLEAN_LIBRARY", library)
+
+    _create_index(index)
+    with sqlite3.connect(index) as conn:
+        conn.executemany(
+            "INSERT INTO records (citekey, doi, title, added_at) VALUES (?, ?, ?, ?)",
+            [
+                ("IndexOnly2026", "10.1000/index-only", "Index only", "2026-05-01"),
+                ("FailedFetch2026", "10.1000/fail", "Failed fetch", "2026-05-02"),
+            ],
+        )
+
+    pdf_backlog.add(
+        "10.1000/fail",
+        title="Failed fetch",
+        citekey="FailedFetch2026",
+        tried=["publisher"],
+    )
+
+    entries = pdf_backlog.list_entries(include_index_missing=False)
+
+    assert [entry["citekey"] for entry in entries] == ["FailedFetch2026"]
+    assert entries[0]["state"] == "automated_fetch_failed"
+    assert entries[0]["source"] == "paper_intake"
+
+
 def test_list_entries_tag_filter_excludes_other_projects(monkeypatch, tmp_path):
     backlog = tmp_path / "pdf_backlog.json"
     index = tmp_path / "index.sqlite"
@@ -214,13 +246,15 @@ def test_list_entries_tag_filter_excludes_other_projects(monkeypatch, tmp_path):
 
 def test_api_backlog_count_matches_entry_snapshot(monkeypatch):
     captured_tags = []
+    captured_include_index_missing = []
     entries = [
         {"citekey": "One2026", "doi": "10.1000/one", "title": "One"},
         {"citekey": "Two2026", "doi": "10.1000/two", "title": "Two"},
     ]
 
-    def list_entries(*, tag=None):
+    def list_entries(*, tag=None, include_index_missing=True):
         captured_tags.append(tag)
+        captured_include_index_missing.append(include_index_missing)
         return entries
 
     def count_should_not_be_called(*_, **__):
@@ -252,6 +286,44 @@ def test_api_backlog_count_matches_entry_snapshot(monkeypatch):
     assert payload["scope"] == "tag"
     assert payload["tag"] == "p011"
     assert captured_tags == ["p011"]
+    assert captured_include_index_missing == [True]
+
+
+def test_api_backlog_tracked_scope_omits_index_inventory(monkeypatch):
+    captured_calls = []
+    entries = [
+        {"citekey": "Failed2026", "doi": "10.1000/fail", "title": "Failed"},
+    ]
+
+    def list_entries(*, tag=None, include_index_missing=True):
+        captured_calls.append((tag, include_index_missing))
+        return entries
+
+    monkeypatch.setattr(pdf_backlog_server.pdf_backlog, "reconcile", lambda: None)
+    monkeypatch.setattr(pdf_backlog_server.pdf_backlog, "list_entries", list_entries)
+
+    httpd = pdf_backlog_server.ThreadedServer(
+        ("127.0.0.1", 0),
+        pdf_backlog_server.Handler,
+    )
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = httpd.server_address[1]
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/api/backlog?scope=tracked",
+            timeout=5,
+        ) as response:
+            payload = json.load(response)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    assert payload["count"] == 1
+    assert payload["entries"] == entries
+    assert payload["scope"] == "tracked"
+    assert payload["tag"] == ""
+    assert captured_calls == [(None, False)]
 
 
 def test_backfill_outcome_reports_subprocess_stderr():
