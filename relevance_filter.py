@@ -177,6 +177,11 @@ Abstract: {abstract}
 ================================================================================
 DECISION RULES:
 ================================================================================
+- FIRST, regardless of topic, journal, or author: skip non-research content — \
+news articles, explainers, opinion/editorial pieces, press releases, popular- \
+science or magazine writeups, interviews, and blog posts. This library is for \
+primary research and scholarly work only; a climate explainer in an outlet \
+like The Conversation, even by an admired author, is a skip.
 - save: Clear fit. Core topic; OR strong adjacent topic + theory hook; OR by \
 one of the inspiring authors in a relevant area; OR papers that advance \
 understanding/theory in any of his core or strong-adjacent areas.

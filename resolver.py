@@ -109,14 +109,16 @@ def strip_markup(text: str) -> str:
 _ABSTRACT_HOSTS = ('meetingorganizer.copernicus.org',)
 
 # Hosts known to serve non-publication content — personal websites, CVs,
-# student project pages, teaching materials, talk slides. Scholar
-# occasionally links here when authors host working papers or reports
-# that are not formal publications. Match on host suffix so any path
-# under these hosts is skipped.
+# student project pages, teaching materials, talk slides, and news or
+# explainer outlets (popular-science writeups). Scholar occasionally links
+# here when authors host working papers, reports, or news pieces that are
+# not formal research publications. Match on host suffix so any path under
+# these hosts is skipped.
 _NONPUB_HOSTS = (
     'yilinwangplanets.com',  # student summer reports (Wordsworth lab)
     'patents.google.com',    # patents — not academic publications
     'researchsquare.com',    # noisy preprint server; skip outright
+    'theconversation.com',   # news/explainer outlet — not peer-reviewed research
     # Add more as encountered. Keep authoritative in this file — personal
     # hosts are not suitable for publishers.json because they do not have
     # a DOI pattern to extract.
