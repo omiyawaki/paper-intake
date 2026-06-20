@@ -158,6 +158,21 @@ def test_gemini_antigravity_auth_prompt_is_expected_skip(monkeypatch):
         rf.classify_with_gemini("prompt")
 
 
+def test_gemini_antigravity_auth_timeout_is_expected_skip(monkeypatch):
+    def fake_run(cmd, capture_output, text, timeout):
+        raise subprocess.TimeoutExpired(
+            cmd,
+            timeout,
+            output="Authentication required. Please visit the URL to log in.\n",
+            stderr="Waiting for authentication.\n",
+        )
+
+    monkeypatch.setattr(rf.subprocess, "run", fake_run)
+
+    with pytest.raises(rf.BackendUnavailable):
+        rf.classify_with_gemini("prompt", timeout=10)
+
+
 def test_grok_invocation_uses_neutral_cwd_and_json_classifier_flags(monkeypatch):
     calls = []
 

@@ -153,6 +153,7 @@ def _is_antigravity_unavailable(text: str) -> bool:
     return (
         'authentication required' in t
         or 'authentication timed out' in t
+        or 'waiting for authentication' in t
         or 'not authenticated' in t
         or 'not logged in' in t
         or 'sign in' in t
@@ -355,6 +356,15 @@ def classify_with_gemini(prompt: str, model: Optional[str] = None,
         raise BackendUnavailable(
             'Antigravity CLI agy is not installed on this host'
         ) from e
+    except subprocess.TimeoutExpired as e:
+        out = e.output.decode() if isinstance(e.output, bytes) else e.output
+        err = e.stderr.decode() if isinstance(e.stderr, bytes) else e.stderr
+        timeout_text = '\n'.join(part for part in (out, err) if part)
+        if _is_antigravity_unavailable(timeout_text):
+            raise BackendUnavailable(
+                'Antigravity CLI auth unavailable for Gemini backend'
+            ) from e
+        raise RuntimeError(f'gemini timed out after {timeout}s') from e
     latency = time.time() - t0
     if r.returncode != 0:
         err = (r.stderr or r.stdout).strip()
