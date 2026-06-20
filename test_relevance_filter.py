@@ -108,6 +108,56 @@ def test_claude_haiku_runs_when_default_pmode_state_is_unavailable(
     assert result.model == "haiku"
 
 
+def test_gemini_invocation_uses_antigravity_cli(monkeypatch):
+    calls = []
+
+    def fake_run(cmd, capture_output, text, timeout):
+        calls.append(cmd)
+        payload = {
+            "decision": "save",
+            "confidence": "high",
+            "reason": "test",
+        }
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
+
+    monkeypatch.setattr(rf.subprocess, "run", fake_run)
+
+    result = rf.classify_with_gemini("prompt", model="Gemini 3.5 Flash (Low)")
+
+    assert result.backend == "gemini"
+    assert calls[0][0] == "agy"
+    assert "--print" in calls[0]
+    assert calls[0][calls[0].index("--print") + 1] == "prompt"
+    assert "--sandbox" in calls[0]
+    assert calls[0][calls[0].index("--model") + 1] == "Gemini 3.5 Flash (Low)"
+
+
+def test_gemini_missing_antigravity_cli_is_expected_skip(monkeypatch):
+    def fake_run(*_args, **_kwargs):
+        raise FileNotFoundError("agy")
+
+    monkeypatch.setattr(rf.subprocess, "run", fake_run)
+
+    with pytest.raises(rf.BackendUnavailable):
+        rf.classify_with_gemini("prompt")
+
+
+def test_gemini_antigravity_auth_prompt_is_expected_skip(monkeypatch):
+    def fake_run(cmd, capture_output, text, timeout):
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            "Authentication required. Please visit the URL to log in.\n"
+            "Error: authentication timed out.\n",
+            "",
+        )
+
+    monkeypatch.setattr(rf.subprocess, "run", fake_run)
+
+    with pytest.raises(rf.BackendUnavailable):
+        rf.classify_with_gemini("prompt")
+
+
 def test_grok_invocation_uses_neutral_cwd_and_json_classifier_flags(monkeypatch):
     calls = []
 

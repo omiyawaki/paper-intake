@@ -10,7 +10,7 @@ vote (with tie -> maybe) produces the final decision. Each is invoked via its
 subscription CLI:
     - claude:  anthropic claude-code CLI (default: haiku)
     - codex:   openai codex CLI
-    - gemini:  google gemini CLI
+    - gemini:  Google Antigravity CLI (agy)
     - grok:    xAI grok CLI (headless -p + sandboxed)
 
 Claude/codex use JSON-Schema-constrained output; gemini/grok are prompted for
@@ -146,6 +146,20 @@ def _codex_error_preview(text: str) -> str:
 
 def _grok_cwd() -> str:
     return os.environ.get('PAPER_INTAKE_GROK_CWD') or tempfile.gettempdir()
+
+
+def _is_antigravity_unavailable(text: str) -> bool:
+    t = (text or '').lower()
+    return (
+        'authentication required' in t
+        or 'authentication timed out' in t
+        or 'not authenticated' in t
+        or 'not logged in' in t
+        or 'sign in' in t
+        or 'login required' in t
+        or 'no credentials' in t
+        or 'unauthorized' in t
+    )
 
 
 # ---------- prompt construction ----------
@@ -330,17 +344,32 @@ def classify_with_claude(prompt: str, model: str = 'haiku',
 def classify_with_gemini(prompt: str, model: Optional[str] = None,
                          timeout: int = 240) -> Verdict:
     t0 = time.time()
-    cmd = ['gemini', '--prompt', prompt,
-           '--output-format', 'json',
-           '--approval-mode', 'plan']  # plan = read-only
+    cmd = ['agy', '--print', prompt,
+           '--print-timeout', f'{timeout}s',
+           '--sandbox']
     if model:
-        cmd += ['-m', model]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        cmd += ['--model', model]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError as e:
+        raise BackendUnavailable(
+            'Antigravity CLI agy is not installed on this host'
+        ) from e
     latency = time.time() - t0
     if r.returncode != 0:
-        raise RuntimeError(f'gemini failed: {r.stderr.strip()[:300]}')
-    # Gemini JSON wrapper varies by version; try to find the assistant text.
+        err = (r.stderr or r.stdout).strip()
+        if _is_antigravity_unavailable(err):
+            raise BackendUnavailable(
+                'Antigravity CLI auth unavailable for Gemini backend'
+            )
+        raise RuntimeError(f'gemini failed: {err[:300]}')
+    # Antigravity print mode normally returns plain assistant text. Preserve
+    # wrapper parsing in case future versions add a JSON envelope.
     raw = r.stdout
+    if _is_antigravity_unavailable(raw) and not re.search(r'\{.*\}', raw, re.DOTALL):
+        raise BackendUnavailable(
+            'Antigravity CLI auth unavailable for Gemini backend'
+        )
     text = raw
     try:
         wrapper = json.loads(raw)

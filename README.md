@@ -20,7 +20,7 @@ For RSS items and any future source that needs filtering, four LLMs vote in para
 
 - Claude (Sonnet/Haiku) via `claude --print` (Max subscription)
 - Codex via `codex exec` (OpenAI subscription)
-- Gemini via `gemini --prompt` (Google account)
+- Gemini via `agy --print` (Google Antigravity CLI)
 - Grok via `grok -p` (xAI / local ~/.grok CLI, sandboxed read-only)
 
 Majority wins. Ties / save-vs-skip disagreements demote to `maybe` for human review. The filter reads two profile files:
