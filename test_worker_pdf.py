@@ -83,6 +83,61 @@ def test_process_verified_paper_no_refetch_when_glean_add_queued_backlog(
     assert outcome.pdf_tried == ["doi.org-meta", "unpaywall"]
 
 
+def test_process_verified_paper_clears_backlog_when_new_duplicate_is_dropped(
+    monkeypatch,
+):
+    """When `glean add` queues a PDF backlog entry, a later duplicate drop
+    deletes that new Glean record. The backlog entry must go too or the
+    backfill worker retries a citekey that no longer exists."""
+    removed = []
+
+    monkeypatch.setattr(worker, "glean_find_by_title_and_doi", lambda *_: None)
+    monkeypatch.setattr(
+        worker,
+        "glean_quick_add",
+        lambda *_: ("Wang2026Mechanisms", True),
+    )
+    monkeypatch.setattr(worker, "glean_get_pages", lambda *_: "")
+    monkeypatch.setattr(worker, "glean_clear_fields", lambda *_, **__: True)
+    monkeypatch.setattr(worker, "_glean_main_attachment_path", lambda *_: None)
+    monkeypatch.setattr(
+        worker,
+        "_check_supersession",
+        lambda *_, **__: "dropped (existing duplicate id=Huang2024Arctic)",
+    )
+    monkeypatch.setattr(
+        worker.pdf_backlog,
+        "tried_for",
+        lambda **__: ["ams-xml-to-pdf"],
+    )
+    monkeypatch.setattr(
+        worker.pdf_backlog,
+        "remove",
+        lambda identifier: removed.append(identifier) or True,
+    )
+    monkeypatch.setattr(worker, "log", lambda *_, **__: None)
+
+    outcome = worker._process_verified_paper(
+        worker.Paper(
+            title=(
+                "Mechanisms Driving CO2 Instantaneous Radiative Forcing "
+                "Enhancement in Warmer Climates"
+            ),
+            authors_line="Wang, Jane",
+            publisher_url="https://doi.org/10.1175/JCLI-D-25-0569.1",
+        ),
+        "10.1175/JCLI-D-25-0569.1",
+        "test",
+        set(),
+        False,
+        None,
+    )
+
+    assert outcome.status == "added"
+    assert outcome.supersession == "dropped (existing duplicate id=Huang2024Arctic)"
+    assert "10.1175/JCLI-D-25-0569.1" in removed
+
+
 def test_process_verified_paper_manual_add_still_fetches(monkeypatch):
     """manual_add (review-queue fallback) bypasses `glean add`, which never
     fetches a PDF — so worker must still fetch inline on that path."""

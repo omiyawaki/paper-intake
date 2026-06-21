@@ -434,6 +434,11 @@ def _process_verified_paper(paper: Paper, doi: str, method: str,
             elif supersession_msg.startswith('dropped'):
                 # Our new entry was deleted; nothing for us to sync.
                 surviving_id = None
+                try:
+                    pdf_backlog.remove(doi)
+                    pdf_backlog.remove(pub_id)
+                except Exception as e:
+                    log(f'WARN: pdf_backlog.remove failed after duplicate drop: {e}')
     except Exception as e:
         log(f'WARN: supersession check raised for {doi}: {e}')
 

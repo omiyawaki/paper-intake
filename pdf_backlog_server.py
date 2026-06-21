@@ -889,6 +889,48 @@ def _bounded_pdf_subprocess_env() -> dict[str, str]:
     return env
 
 
+def _resolve_backfill_entry(entry: dict) -> dict | None:
+    """Return an entry with a live Glean citekey, or remove stale backlog.
+
+    Durable backlog entries can outlive the record that first queued them when
+    the worker later drops that new record as a duplicate. Retrying those by
+    stale citekey cannot succeed, so remove them instead of launching
+    `glean backfill-pdfs` forever. If the DOI still exists under a renamed or
+    disambiguated citekey, refresh the stored citekey and continue.
+    """
+    doi = entry.get('doi') or ''
+    citekey = entry.get('citekey') or ''
+    if not doi or not citekey:
+        return None
+    try:
+        live_citekey = pdf_backlog.citekey_for_doi(doi)
+    except Exception:
+        return entry
+    if not live_citekey:
+        pdf_backlog.remove(doi)
+        print(
+            f'[backfill] {citekey}: removed stale backlog entry '
+            f'(record not in glean for {doi})',
+            flush=True,
+        )
+        return None
+    if live_citekey != citekey:
+        updated = dict(entry)
+        updated['citekey'] = live_citekey
+        pdf_backlog.add(
+            doi,
+            title=entry.get('title') or '',
+            citekey=live_citekey,
+            tried=entry.get('tried') or [],
+        )
+        print(
+            f'[backfill] {citekey}: refreshed citekey -> {live_citekey}',
+            flush=True,
+        )
+        return updated
+    return entry
+
+
 def _start_backfill_worker() -> None:
     """Spawn a daemon thread that automatically drains the backlog.
 
@@ -957,6 +999,9 @@ def _start_backfill_worker() -> None:
                         # Skip no-DOI entries (books / non-DOI items) and
                         # empty-citekey entries (caller will heal those
                         # at /attach time when a real PDF arrives).
+                        continue
+                    entry = _resolve_backfill_entry(entry)
+                    if entry is None:
                         continue
                     last_at = _parse_iso(entry.get('last_attempt_at') or '')
                     if last_at and (now - last_at) < BACKFILL_RETRY_S:

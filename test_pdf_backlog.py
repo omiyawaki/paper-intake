@@ -481,6 +481,75 @@ def test_mark_backfill_subprocess_failure_updates_backlog(monkeypatch):
     ]
 
 
+def test_resolve_backfill_entry_removes_stale_missing_glean_record(monkeypatch):
+    removed = []
+
+    monkeypatch.setattr(
+        pdf_backlog_server.pdf_backlog,
+        "citekey_for_doi",
+        lambda doi: "",
+    )
+    monkeypatch.setattr(
+        pdf_backlog_server.pdf_backlog,
+        "remove",
+        lambda identifier: removed.append(identifier) or True,
+    )
+
+    entry = {
+        "doi": "10.1175/JCLI-D-25-0569.1",
+        "citekey": "Wang2026Mechanisms",
+        "title": (
+            "Mechanisms Driving CO2 Instantaneous Radiative Forcing "
+            "Enhancement in Warmer Climates"
+        ),
+    }
+
+    assert pdf_backlog_server._resolve_backfill_entry(entry) is None
+    assert removed == ["10.1175/JCLI-D-25-0569.1"]
+
+
+def test_resolve_backfill_entry_refreshes_stale_citekey_from_doi(monkeypatch):
+    adds = []
+
+    monkeypatch.setattr(
+        pdf_backlog_server.pdf_backlog,
+        "citekey_for_doi",
+        lambda doi: "Wang2026MechanismsA",
+    )
+    monkeypatch.setattr(
+        pdf_backlog_server.pdf_backlog,
+        "add",
+        lambda doi, **kwargs: adds.append((doi, kwargs)),
+    )
+
+    entry = {
+        "doi": "10.1175/JCLI-D-25-0569.1",
+        "citekey": "Wang2026Mechanisms",
+        "title": (
+            "Mechanisms Driving CO2 Instantaneous Radiative Forcing "
+            "Enhancement in Warmer Climates"
+        ),
+        "tried": ["ams-xml-to-pdf"],
+    }
+
+    resolved = pdf_backlog_server._resolve_backfill_entry(entry)
+
+    assert resolved["citekey"] == "Wang2026MechanismsA"
+    assert adds == [
+        (
+            "10.1175/JCLI-D-25-0569.1",
+            {
+                "title": (
+                    "Mechanisms Driving CO2 Instantaneous Radiative Forcing "
+                    "Enhancement in Warmer Climates"
+                ),
+                "citekey": "Wang2026MechanismsA",
+                "tried": ["ams-xml-to-pdf"],
+            },
+        )
+    ]
+
+
 def test_bounded_pdf_subprocess_env_uses_short_browser_timeouts(monkeypatch):
     monkeypatch.delenv("PAPER_INTAKE_PDF_TIMEOUT_MS", raising=False)
     monkeypatch.delenv("PAPER_INTAKE_PDF_LANDING_WAIT_MS", raising=False)
