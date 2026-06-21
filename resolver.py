@@ -557,7 +557,7 @@ class InvestigateResult:
 def investigate_doi(doi: str, expected_title: str,
                     authors_line: str = '') -> InvestigateResult:
     """Deeper resolution pass for an entry that's been failing CrossRef
-    verification for ~6 months. Tries:
+    verification through the retry horizon. Tries:
 
       1. CrossRef DOI lookup (one more shot in case lag finally cleared).
       2. CrossRef title query (catches URL→DOI extraction errors that
@@ -569,10 +569,15 @@ def investigate_doi(doi: str, expected_title: str,
     don't trust a name without that round-trip. The result's source
     distinguishes how the DOI was confirmed.
     """
+    original_doi = doi
+    doi = _strip_doi_format_suffix(doi)
     ok, cr_title = verify_doi(doi, expected_title)
     if ok:
-        return InvestigateResult(doi, 'crossref', cr_title,
-                                 'CrossRef now indexes this DOI')
+        note = 'CrossRef now indexes this DOI'
+        if doi.lower() != original_doi.lower():
+            note = ('DOI normalized from a publisher format URL suffix; '
+                    'CrossRef indexes the corrected DOI')
+        return InvestigateResult(doi, 'crossref', cr_title, note)
 
     surname = first_author_surname(authors_line) if authors_line else ''
     alt_doi = doi_from_crossref(expected_title, surname)
@@ -597,7 +602,7 @@ def investigate_doi(doi: str, expected_title: str,
 
     return InvestigateResult(
         None, 'unresolved',
-        notes=('no source confirmed the DOI after 6 months; '
+        notes=('no source confirmed the DOI after 45 days; '
                'metadata likely needs human review'),
     )
 
