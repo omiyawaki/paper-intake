@@ -979,6 +979,11 @@ OPERATION_ID_HEADER = 'X-Glean-Operation-ID'
 _OPERATION_RESPONSE_CACHE: dict[str, tuple[int, dict]] = {}
 _OPERATION_CACHE_LOCK = threading.Lock()
 
+_BACKLOG_RECONCILE_TTL_S = 5.0
+_BACKLOG_RECONCILE_LOCK = threading.Lock()
+_BACKLOG_RECONCILE_LAST_OK = 0.0
+_BACKLOG_RECONCILE_RUNNING = False
+
 
 def _with_operation_ack(body: dict, operation_id: str | None) -> dict:
     result = dict(body)
@@ -1022,7 +1027,56 @@ def _review_add_worker_timeout_body(
     }
 
 
+def _reconcile_backlog_for_api() -> None:
+    """Schedule expensive backlog reconciliation for request bursts.
+
+    `/api/backlog` is hit by foreground and headless app instances, plus
+    event-triggered refreshes. Reconcile scans the Glean index and checks
+    attachment paths, so the HTTP handler returns the current JSON snapshot
+    immediately and lets one background reconcile refresh the durable backlog
+    for the next request.
+    """
+    global _BACKLOG_RECONCILE_RUNNING
+    with _BACKLOG_RECONCILE_LOCK:
+        now = time.monotonic()
+        if now - _BACKLOG_RECONCILE_LAST_OK < _BACKLOG_RECONCILE_TTL_S:
+            return
+        if _BACKLOG_RECONCILE_RUNNING:
+            return
+        _BACKLOG_RECONCILE_RUNNING = True
+
+    def run() -> None:
+        global _BACKLOG_RECONCILE_LAST_OK, _BACKLOG_RECONCILE_RUNNING
+        succeeded = False
+        try:
+            pdf_backlog.reconcile()
+            succeeded = True
+        except Exception as e:
+            sys.stderr.write(f'WARN: backlog reconcile failed: {e}\n')
+            sys.stderr.flush()
+        finally:
+            with _BACKLOG_RECONCILE_LOCK:
+                if succeeded:
+                    _BACKLOG_RECONCILE_LAST_OK = time.monotonic()
+                _BACKLOG_RECONCILE_RUNNING = False
+
+    threading.Thread(
+        target=run,
+        daemon=True,
+        name='api-backlog-reconcile',
+    ).start()
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
+
+    def handle(self):
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            # Normal for clients that timed out or closed an SSE/reused
+            # connection before sending another request. BaseHTTPRequestHandler
+            # otherwise lets socketserver print a full traceback to stderr.
+            pass
 
     def _json(self, status: int, body: dict) -> None:
         operation_id = self.headers.get(OPERATION_ID_HEADER)
@@ -1090,13 +1144,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # Tailnet-only; no auth. Kept cheap (a few KB) so the mb page
             # can poll every 10s without thinking about caching.
             #
-            # Reconcile against the glean attachments index on every poll
-            # so the UI reflects live state. PDFs attached out-of-band
-            # (manual `glean attach`, iCloud sync from another machine,
-            # batch backlog runs) drop off without waiting for the daily
-            # digest. Cost is one SQLite read against the glean index.
+            # Kick off a coalesced background reconcile so PDFs attached
+            # out-of-band drop off soon, while this request still returns
+            # the current backlog snapshot immediately.
             try:
-                pdf_backlog.reconcile()
+                _reconcile_backlog_for_api()
             except Exception as e:
                 sys.stderr.write(f'WARN: backlog reconcile failed: {e}\n')
                 sys.stderr.flush()
@@ -1455,8 +1507,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         msg = fmt % args if args else fmt
         if '/health' in msg:
             return
-        if self.command == 'GET' and (' 200 ' in msg) and (' / ' in msg or 'index.html' in msg):
-            return
+        if self.command == 'GET' and (' 200 ' in msg):
+            quiet_paths = (
+                ' / ',
+                'index.html',
+                '/api/backlog',
+                '/api/review-queue',
+                '/api/author-proposals',
+                '/events',
+            )
+            if any(path in msg for path in quiet_paths):
+                return
         sys.stderr.write(
             f'[{datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}] '
             f'{self.client_address[0]} {msg}\n'

@@ -1,7 +1,9 @@
 import json
 import sqlite3
 import threading
+import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 import pdf_backlog
 import pdf_backlog_server
@@ -324,6 +326,116 @@ def test_api_backlog_tracked_scope_omits_index_inventory(monkeypatch):
     assert payload["scope"] == "tracked"
     assert payload["tag"] == ""
     assert captured_calls == [(None, False)]
+
+
+def test_api_backlog_coalesces_reconcile_during_request_burst(monkeypatch):
+    reconcile_calls = 0
+    reconcile_lock = threading.Lock()
+
+    def reconcile():
+        nonlocal reconcile_calls
+        with reconcile_lock:
+            reconcile_calls += 1
+        time.sleep(0.05)
+
+    monkeypatch.setattr(pdf_backlog_server.pdf_backlog, "reconcile", reconcile)
+    monkeypatch.setattr(pdf_backlog_server.pdf_backlog, "list_entries", lambda **_: [])
+    monkeypatch.setattr(pdf_backlog_server, "_BACKLOG_RECONCILE_LAST_OK", 0.0, raising=False)
+    monkeypatch.setattr(pdf_backlog_server, "_BACKLOG_RECONCILE_RUNNING", False, raising=False)
+
+    httpd = pdf_backlog_server.ThreadedServer(
+        ("127.0.0.1", 0),
+        pdf_backlog_server.Handler,
+    )
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = httpd.server_address[1]
+
+        def fetch():
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/api/backlog?scope=tracked",
+                timeout=5,
+            ) as response:
+                return json.load(response)
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            payloads = list(executor.map(lambda _: fetch(), range(4)))
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    assert [payload["count"] for payload in payloads] == [0, 0, 0, 0]
+    assert reconcile_calls == 1
+
+
+def test_api_backlog_returns_without_waiting_for_slow_reconcile(monkeypatch):
+    reconcile_started = threading.Event()
+    release_reconcile = threading.Event()
+
+    def reconcile():
+        reconcile_started.set()
+        release_reconcile.wait(timeout=2)
+
+    monkeypatch.setattr(pdf_backlog_server.pdf_backlog, "reconcile", reconcile)
+    monkeypatch.setattr(pdf_backlog_server.pdf_backlog, "list_entries", lambda **_: [])
+    monkeypatch.setattr(pdf_backlog_server, "_BACKLOG_RECONCILE_LAST_OK", 0.0, raising=False)
+    monkeypatch.setattr(pdf_backlog_server, "_BACKLOG_RECONCILE_RUNNING", False, raising=False)
+
+    httpd = pdf_backlog_server.ThreadedServer(
+        ("127.0.0.1", 0),
+        pdf_backlog_server.Handler,
+    )
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = httpd.server_address[1]
+        start = time.perf_counter()
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/api/backlog?scope=tracked",
+            timeout=5,
+        ) as response:
+            payload = json.load(response)
+        elapsed = time.perf_counter() - start
+        release_reconcile.set()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    assert payload["count"] == 0
+    assert reconcile_started.wait(timeout=1)
+    assert elapsed < 0.5
+
+
+def test_handler_swallows_client_reset_before_request_line(monkeypatch):
+    def raise_reset(_handler):
+        raise ConnectionResetError("client closed early")
+
+    monkeypatch.setattr(
+        pdf_backlog_server.http.server.BaseHTTPRequestHandler,
+        "handle",
+        raise_reset,
+    )
+    handler = object.__new__(pdf_backlog_server.Handler)
+
+    pdf_backlog_server.Handler.handle(handler)
+
+
+def test_log_message_skips_successful_polling_endpoints(capsys):
+    handler = object.__new__(pdf_backlog_server.Handler)
+    handler.command = "GET"
+    handler.client_address = ("127.0.0.1", 12345)
+
+    for path in (
+        "/api/backlog?scope=tracked",
+        "/api/review-queue",
+        "/api/author-proposals",
+        "/events",
+    ):
+        handler.log_message('"GET %s HTTP/1.1" 200 -', path)
+
+    captured = capsys.readouterr()
+    assert captured.err == ""
 
 
 def test_backfill_outcome_reports_subprocess_stderr():
