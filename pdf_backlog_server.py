@@ -55,9 +55,9 @@ def _entry_for_doi(doi: str) -> dict:
     logging the user's decision."""
     if not doi:
         return {}
-    target = doi.lower()
+    target = review_queue.canonicalize_doi(doi)
     for e in review_queue.parse():
-        if (e.get('doi') or '').lower() == target:
+        if review_queue.canonicalize_doi(e.get('doi', '')) == target:
             return e
     return {}
 
@@ -1304,7 +1304,53 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._log_event(f'decision log failed for {doi}: {e}')
             return False
 
-    def _review_action_add(self, doi: str) -> dict:
+    def _review_result_body(self,
+                            doi: str,
+                            removal: dict,
+                            *,
+                            decision_logged: bool,
+                            worker_output: str = '') -> dict:
+        status = removal.get('status', 'not_found')
+        ok = status in {
+            'removed',
+            'already_decided',
+            'already_removed',
+            'not_queued_added',
+        }
+        body = {
+            'ok': ok,
+            'doi': doi,
+            'review_status': status,
+            'removed_from_queue': bool(removal.get('removed')),
+            'decision_logged': decision_logged,
+        }
+        if removal.get('matched_doi'):
+            body['matched_doi'] = removal['matched_doi']
+        if worker_output:
+            body['worker_output'] = worker_output[:600]
+        if not ok:
+            body['error'] = status
+            body['detail'] = f'Review queue action did not retire {doi}: {status}'
+        return body
+
+    def _log_review_action_result(self, endpoint: str, body: dict) -> None:
+        headers = getattr(self, 'headers', {})
+        operation_id = headers.get(OPERATION_ID_HEADER, '')
+        sys.stderr.write(
+            f'[{datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}] '
+            f'{self.client_address[0]} REVIEW endpoint={endpoint} '
+            f'doi={body.get("doi", "")} '
+            f'status={body.get("review_status", "")} '
+            f'removed_from_queue={body.get("removed_from_queue", False)} '
+            f'decision_logged={body.get("decision_logged", False)} '
+            f'operation_id={operation_id}\n'
+        )
+        sys.stderr.flush()
+
+    def _review_action_add(self,
+                           doi: str,
+                           *,
+                           require_queue_entry: bool = True) -> dict:
         """Invoke worker.py --add for the chosen DOI, then strip the
         entry from review_queue.md and log the decision."""
         if not doi:
@@ -1313,6 +1359,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # title + reasoning for the decisions log even after the entry
         # is gone.
         entry = _entry_for_doi(doi)
+        if require_queue_entry and not entry:
+            removal = review_queue.remove_by_doi(doi)
+            body = self._review_result_body(
+                doi,
+                removal,
+                decision_logged=False,
+            )
+            self._log_review_action_result('/api/review/add', body)
+            return body
         try:
             r = subprocess.run(
                 ['/usr/bin/python3', WORKER_PY, '--add', doi],
@@ -1330,35 +1385,50 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 'rc': r.returncode,
                 'detail': (r.stderr or r.stdout).strip()[:600],
             }
-        try:
-            removed = review_queue.remove_by_doi(doi)
-        except Exception as e:
-            removed = False
-            self._log_event(f'review remove failed for {doi}: {e}')
+        if entry:
+            try:
+                removal = review_queue.remove_by_doi(doi)
+            except Exception as e:
+                removal = {
+                    'status': 'remove_failed',
+                    'removed': False,
+                    'canonical_doi': review_queue.canonicalize_doi(doi),
+                    'matched_doi': '',
+                }
+                self._log_event(f'review remove failed for {doi}: {e}')
+        else:
+            removal = {
+                'status': 'not_queued_added',
+                'removed': False,
+                'canonical_doi': review_queue.canonicalize_doi(doi),
+                'matched_doi': '',
+            }
         logged = self._log_review_decision(doi, 'save', entry, 'webui-add')
-        return {
-            'ok': True,
-            'doi': doi,
-            'removed_from_queue': removed,
-            'worker_output': (r.stdout or '').strip()[:600],
-            'decision_logged': logged,
-        }
+        body = self._review_result_body(
+            doi,
+            removal,
+            decision_logged=logged,
+            worker_output=(r.stdout or '').strip(),
+        )
+        self._log_review_action_result('/api/review/add', body)
+        return body
 
     def _review_action_skip(self, doi: str) -> dict:
         if not doi:
             return {'ok': False, 'error': 'missing doi'}
         entry = _entry_for_doi(doi)
         try:
-            removed = review_queue.remove_by_doi(doi)
+            removal = review_queue.remove_by_doi(doi)
         except Exception as e:
             return {'ok': False, 'error': 'remove failed', 'detail': str(e)}
         logged = self._log_review_decision(doi, 'skip', entry, 'webui-skip')
-        return {
-            'ok': True,
-            'doi': doi,
-            'removed_from_queue': removed,
-            'decision_logged': logged,
-        }
+        body = self._review_result_body(
+            doi,
+            removal,
+            decision_logged=logged,
+        )
+        self._log_review_action_result('/api/review/skip', body)
+        return body
 
     def do_POST(self):
         cached = _cached_operation_response(self.headers.get(OPERATION_ID_HEADER))
@@ -1366,10 +1436,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json(cached[0], cached[1])
         if self.path == '/api/review/add':
             form = self._read_body_form()
-            return self._json(200, self._review_action_add(form.get('doi', '')))
+            body = self._review_action_add(
+                form.get('doi', ''),
+                require_queue_entry=form.get('source') != 'add-paper',
+            )
+            return self._json(200 if body.get('ok') else 409, body)
         if self.path == '/api/review/skip':
             form = self._read_body_form()
-            return self._json(200, self._review_action_skip(form.get('doi', '')))
+            body = self._review_action_skip(form.get('doi', ''))
+            return self._json(200 if body.get('ok') else 409, body)
         if self.path == '/api/author/follow':
             form = self._read_body_form()
             author = form.get('author', '').strip()

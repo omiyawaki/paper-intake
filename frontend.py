@@ -697,6 +697,14 @@ DROP_JS = """
     'author-dismiss':   { url: '/api/author/dismiss',  label: 'Dismissing…', ok: 'Dismissed · ', countKey: 'author' },
   };
 
+  function actionSucceeded(action, payload) {
+    if (!payload || !payload.ok) return false;
+    if (action === 'add' || action === 'skip') {
+      return ['removed', 'already_decided', 'already_removed'].includes(payload.review_status);
+    }
+    return true;
+  }
+
   // Locate the count pill for a section, decrement its number in place,
   // and (if it hit zero) fade out the whole section so we don't leave
   // a "🤔 0" badge sitting above an empty area.
@@ -742,7 +750,7 @@ DROP_JS = """
           body: fd.toString(),
         });
         const j = await r.json();
-        if (j.ok) {
+        if (actionSucceeded(action, j)) {
           showToast(cfg.ok + (doi || author), 'ok');
           if (card) {
             // CSS can't transition from height:auto to 0. Pin the

@@ -15,9 +15,11 @@ import os
 import subprocess
 import sys
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
 
 from relevance_filter import PaperMeta, Verdict
+import review_queue
 
 TOOL_DIR = os.path.dirname(os.path.abspath(__file__))
 WORKER_PATH = os.path.join(TOOL_DIR, 'worker.py')
@@ -76,6 +78,36 @@ def route_maybe(meta: PaperMeta, verdict: Verdict, link: str = ""):
 
     link: the best URL for the paper (used in the markdown block).
     """
+    canonical = review_queue.canonicalize_doi(meta.doi)
+    queue_path = Path(REVIEW_QUEUE_PATH)
+    old_queue_path = review_queue.QUEUE_PATH
+    review_queue.QUEUE_PATH = queue_path
+    try:
+        queued_dois = {
+            review_queue.canonicalize_doi(entry.get('doi', ''))
+            for entry in review_queue.parse()
+        }
+        if canonical and canonical in queued_dois:
+            sys.stderr.write(
+                f'[{_ts()}] NOT QUEUED already-queued: '
+                f'{meta.doi or "(no doi)"} — {meta.title[:60]}\n'
+            )
+            return False
+        if canonical and canonical in review_queue._load_decision_dois():
+            sys.stderr.write(
+                f'[{_ts()}] NOT QUEUED already-decided: '
+                f'{meta.doi or "(no doi)"} — {meta.title[:60]}\n'
+            )
+            return False
+        if canonical and canonical in review_queue._load_library_dois():
+            sys.stderr.write(
+                f'[{_ts()}] NOT QUEUED already-library: '
+                f'{meta.doi or "(no doi)"} — {meta.title[:60]}\n'
+            )
+            return False
+    finally:
+        review_queue.QUEUE_PATH = old_queue_path
+
     ts = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
     url = link or ''
     entry = (
@@ -93,6 +125,7 @@ def route_maybe(meta: PaperMeta, verdict: Verdict, link: str = ""):
     sys.stderr.write(
         f'[{_ts()}] QUEUED for review: {meta.doi or "(no doi)"} — {meta.title[:60]}\n'
     )
+    return True
 
 
 def route_skip(meta: PaperMeta, verdict: Verdict):

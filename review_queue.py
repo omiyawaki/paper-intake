@@ -14,9 +14,9 @@ routing.route_maybe. Each entry looks like:
     To accept: `python3 ~/tools/paper_intake/worker.py --add "<doi>"`
 
 This module exposes:
-  - parse() → list[dict]  for the backlog server's /api/review-queue
-  - remove_by_doi(doi)    when the user clicks Add or Skip on the page
-  - count()               quick stat
+  - parse() -> list[dict] for the backlog server's /api/review-queue
+  - remove_by_doi(doi) when the user clicks Add or Skip on the page
+  - count() quick stat
 """
 from __future__ import annotations
 
@@ -32,6 +32,7 @@ _AUTHORS_RE   = re.compile(r'\*\*Authors\*\*:\s*(.+?)(?=\n- \*\*|\Z)', re.DOTALL
 _JOURNAL_RE   = re.compile(r'\*\*Journal\*\*:\s*(.+)')
 _VERDICT_RE   = re.compile(r'\*\*Verdict\*\*:\s*\w+\s*\(([^)]+)\)\s*—\s*(.+)')
 _REASONING_RE = re.compile(r'\*\*Reasoning\*\*:\s*(.+?)(?=\n\n|\nTo accept:|\Z)', re.DOTALL)
+_DOI_URL_PREFIX_RE = re.compile(r'^https?://(?:dx\.)?doi\.org/', re.IGNORECASE)
 
 
 def _split_entries(text: str) -> list[str]:
@@ -99,8 +100,23 @@ def parse() -> list[dict]:
     return out
 
 
+def canonicalize_doi(doi: str) -> str:
+    """Normalize DOI identity across queue, decision, and library state."""
+    value = (doi or '').strip()
+    while value and value[0] in '<`':
+        value = value[1:].lstrip()
+    while value and value[-1] in '>`.,;':
+        value = value[:-1].rstrip()
+    value = _DOI_URL_PREFIX_RE.sub('', value)
+    while value.endswith('/'):
+        value = value[:-1].rstrip()
+    while value and value[-1] in '>`.,;':
+        value = value[:-1].rstrip()
+    return value.lower()
+
+
 def _normalize_doi(doi: str) -> str:
-    return (doi or '').strip().lower()
+    return canonicalize_doi(doi)
 
 
 def _load_library_dois() -> set[str]:
@@ -222,23 +238,77 @@ def count() -> int:
     return len(parse())
 
 
-def remove_by_doi(doi: str) -> bool:
-    """Strip the entry whose DOI matches (case-insensitive). Returns
-    True if an entry was removed."""
-    if not doi or not QUEUE_PATH.exists():
-        return False
+def _remove_result(status: str,
+                   canonical_doi: str,
+                   *,
+                   removed: bool = False,
+                   matched_doi: str = '') -> dict:
+    return {
+        'status': status,
+        'canonical_doi': canonical_doi,
+        'removed': removed,
+        'matched_doi': matched_doi,
+    }
+
+
+def remove_by_doi(doi: str,
+                  *,
+                  decision_dois: Optional[set[str]] = None,
+                  library_dois: Optional[set[str]] = None) -> dict:
+    """Strip the entry whose DOI matches and return a terminal status."""
+    target = canonicalize_doi(doi)
+    if not target:
+        return _remove_result('missing_doi', target)
+    if not QUEUE_PATH.exists():
+        decisions = {
+            canonicalize_doi(d)
+            for d in (decision_dois if decision_dois is not None
+                      else _load_decision_dois())
+            if d
+        }
+        if target in decisions:
+            return _remove_result('already_decided', target)
+        library = {
+            canonicalize_doi(d)
+            for d in (library_dois if library_dois is not None
+                      else _load_library_dois())
+            if d
+        }
+        if target in library:
+            return _remove_result('already_removed', target)
+        return _remove_result('not_found', target)
+
     text = QUEUE_PATH.read_text()
     chunks = _split_entries(text)
-    target_lower = doi.lower()
     kept: list[str] = []
     removed = False
+    matched_doi = ''
     for chunk in chunks:
         d = _entry_to_dict(chunk)
-        if d is not None and d['doi'].lower() == target_lower:
+        if d is not None and canonicalize_doi(d['doi']) == target:
             removed = True
+            matched_doi = d['doi']
             continue
         kept.append(chunk)
-    if not removed:
-        return False
-    _write_chunks(kept)
-    return True
+    if removed:
+        _write_chunks(kept)
+        return _remove_result('removed', target, removed=True,
+                              matched_doi=matched_doi)
+
+    decisions = {
+        canonicalize_doi(d)
+        for d in (decision_dois if decision_dois is not None
+                  else _load_decision_dois())
+        if d
+    }
+    if target in decisions:
+        return _remove_result('already_decided', target)
+    library = {
+        canonicalize_doi(d)
+        for d in (library_dois if library_dois is not None
+                  else _load_library_dois())
+        if d
+    }
+    if target in library:
+        return _remove_result('already_removed', target)
+    return _remove_result('not_found', target)
