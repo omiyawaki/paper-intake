@@ -342,9 +342,17 @@ def first_author_surname(authors_line: str) -> str:
 
 def _title_similar(a: str, b: str) -> bool:
     norm = lambda s: re.sub(r'[^a-z0-9]+', ' ', s.lower()).strip()
-    aw, bw = set(norm(a).split()), set(norm(b).split())
+    a_words = norm(a).split()
+    b_words = norm(b).split()
+    aw, bw = set(a_words), set(b_words)
     if not aw or not bw:
         return False
+    shorter, longer = (
+        (a_words, b_words) if len(a_words) <= len(b_words)
+        else (b_words, a_words)
+    )
+    if len(shorter) >= 5 and longer[:len(shorter)] == shorter:
+        return True
     return len(aw & bw) / max(len(aw), len(bw)) >= 0.7
 
 

@@ -162,6 +162,28 @@
       "notes": "Elsevier PDF URLs embed the PII but not the DOI. CrossRef indexes PII as an alternative identifier, so filter=alternative-id:<PII> returns the DOI. Pattern matches with or without the trailing /pdf segment."
     },
     {
+      "name": "essoar-preprint-versioned",
+      "host_contains": "essopenarchive.org",
+      "url_pattern": "essopenarchive\\.org/doi/(?:pdf/|full/)?(10\\.22541/essoar\\.[0-9.]+/v\\d+)(?:[?#]|$)",
+      "doi_template": "{1}",
+      "status": "validated",
+      "last_verified": "2026-06-21",
+      "sample_url": "https://essopenarchive.org/doi/pdf/10.22541/essoar.177245874.45134681/v2?download=true",
+      "sample_doi": "10.22541/essoar.177245874.45134681/v2",
+      "notes": "ESS Open Archive DOI paths include an explicit version when the page has one. Keep that version instead of letting the generic /doi/ extractor own this host."
+    },
+    {
+      "name": "essoar-preprint-unversioned",
+      "host_contains": "essopenarchive.org",
+      "url_pattern": "essopenarchive\\.org/doi/(?:pdf/|full/)?(10\\.22541/essoar\\.[0-9.]+)(?:[?#]|$)",
+      "doi_template": "{1}/v1",
+      "status": "validated",
+      "last_verified": "2026-06-21",
+      "sample_url": "https://essopenarchive.org/doi/pdf/10.22541/essoar.15004478",
+      "sample_doi": "10.22541/essoar.15004478/v1",
+      "notes": "Scholar sometimes links to ESSOAr PDF URLs without the version suffix, but CrossRef indexes the DOI as /v1. Add /v1 at extraction time so these papers do not sit in pending verification until the later title-search repair pass."
+    },
+    {
       "name": "generic-doi-segment",
       "host_contains": "",
       "url_pattern": "/doi/(?:pdf/|abs/|full/|epdf/)?(10\\.\\d{4,9}/[^\\s?#]+)",

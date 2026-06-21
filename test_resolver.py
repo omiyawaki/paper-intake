@@ -5,6 +5,43 @@ def test_essoar_doi_is_preprint():
     assert resolver.is_preprint_doi("10.22541/essoar.15002298/v1") is True
 
 
+def test_essoar_unversioned_pdf_url_defaults_to_v1():
+    doi, method, verify_skip = resolver.doi_from_url(
+        "https://essopenarchive.org/doi/pdf/10.22541/essoar.15004478"
+    )
+
+    assert doi == "10.22541/essoar.15004478/v1"
+    assert method == "essoar-preprint-unversioned"
+    assert verify_skip is False
+
+
+def test_essoar_versioned_pdf_url_keeps_explicit_version():
+    doi, method, verify_skip = resolver.doi_from_url(
+        "https://essopenarchive.org/doi/pdf/"
+        "10.22541/essoar.177245874.45134681/v2?download=true"
+    )
+
+    assert doi == "10.22541/essoar.177245874.45134681/v2"
+    assert method == "essoar-preprint-versioned"
+    assert verify_skip is False
+
+
+def test_title_similarity_accepts_specific_truncated_prefix():
+    assert resolver._title_similar(
+        "Recent Temperature and Energy Imbalance Trends",
+        "Recent Temperature and Energy Imbalance Trends Point to Higher "
+        "Estimates of Future Warming",
+    ) is True
+
+
+def test_title_similarity_rejects_too_short_prefix():
+    assert resolver._title_similar(
+        "Recent Temperature",
+        "Recent Temperature and Energy Imbalance Trends Point to Higher "
+        "Estimates of Future Warming",
+    ) is False
+
+
 def test_theconversation_is_nonpub():
     # News/explainer outlet — must be skipped before it ever reaches the add
     # path (regression: a The Conversation heatwave explainer by a followed
