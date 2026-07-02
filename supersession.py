@@ -12,8 +12,8 @@ Decision tree (per candidate match):
     3. Asymmetric author rule (preprint authors must be a subset of the
        newer entry's authors) — if violated, distinct
     4. Title fuzzy similarity
-       - >= 0.50            -> same paper
-       - <  0.50            -> PDF content check
+       - >= 0.85            -> same paper
+       - <  0.85            -> PDF content check
     5. PDF content check (when both PDFs available)
        - Jaccard >= 0.55    -> same paper
        - else               -> flag for review
@@ -224,9 +224,6 @@ def evaluate_pair(
     ts = title_similarity(new_title, old_title)
     if ts >= 0.85:
         return SupersessionVerdict(True, 'high',
-                                   f'title sim {ts:.2f}', title_sim=ts)
-    if ts >= 0.50:
-        return SupersessionVerdict(True, 'medium',
                                    f'title sim {ts:.2f}', title_sim=ts)
 
     # Title diverged → fall back to PDF content check.
