@@ -508,6 +508,30 @@ def test_resolve_backfill_entry_removes_stale_missing_glean_record(monkeypatch):
     assert removed == ["10.1175/JCLI-D-25-0569.1"]
 
 
+def test_resolve_backfill_entry_removes_empty_citekey_missing_glean_record(monkeypatch):
+    removed = []
+
+    monkeypatch.setattr(
+        pdf_backlog_server.pdf_backlog,
+        "citekey_for_doi",
+        lambda doi: "",
+    )
+    monkeypatch.setattr(
+        pdf_backlog_server.pdf_backlog,
+        "remove",
+        lambda identifier: removed.append(identifier) or True,
+    )
+
+    entry = {
+        "doi": "10.1256/smsqj.54006",
+        "citekey": "",
+        "title": "Stationary Rossby-wave propagation in a baroclinic atmosphere",
+    }
+
+    assert pdf_backlog_server._resolve_backfill_entry(entry) is None
+    assert removed == ["10.1256/smsqj.54006"]
+
+
 def test_resolve_backfill_entry_refreshes_stale_citekey_from_doi(monkeypatch):
     adds = []
 
@@ -548,6 +572,20 @@ def test_resolve_backfill_entry_refreshes_stale_citekey_from_doi(monkeypatch):
             },
         )
     ]
+
+
+def test_backfill_due_skips_deterministic_no_candidate_entries():
+    entry = {
+        "doi": "10.5408/17-249.1",
+        "citekey": "Mcconnell2017Instructional",
+        "last_attempt_at": "2026-06-23T22:53:09Z",
+        "tried": ["no-candidates"],
+    }
+
+    assert pdf_backlog_server._backfill_entry_due(
+        entry,
+        now=1_800_000_000.0,
+    ) is False
 
 
 def test_bounded_pdf_subprocess_env_uses_short_browser_timeouts(monkeypatch):

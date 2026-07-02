@@ -348,7 +348,11 @@ def _crossref_link_candidates(doi: str) -> list[Candidate]:
     landing = f'https://doi.org/{doi}'
     out = []
     for link in msg.get('link', []):
-        if link.get('content-type') == 'application/pdf':
+        link_url = link.get('URL') or ''
+        is_pdf_link = link.get('content-type') == 'application/pdf'
+        is_pdf_path = '/doi/pdf/' in urllib.parse.urlparse(link_url).path
+        is_vor = (link.get('content-version') or '').lower() == 'vor'
+        if is_pdf_link or (is_vor and is_pdf_path):
             out.append(Candidate('crossref-link', landing, link['URL']))
     return out
 

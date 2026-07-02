@@ -840,6 +840,24 @@ BACKFILL_PDF_TIMEOUT_MS = 20000
 BACKFILL_PDF_LANDING_WAIT_MS = 1000
 
 
+def _parse_backfill_iso(ts: str) -> float:
+    if not ts:
+        return 0.0
+    try:
+        return datetime.fromisoformat(
+            ts.replace('Z', '+00:00')
+        ).timestamp()
+    except Exception:
+        return 0.0
+
+
+def _backfill_entry_due(entry: dict, *, now: float) -> bool:
+    if set(entry.get('tried') or []) == {'no-candidates'}:
+        return False
+    last_at = _parse_backfill_iso(entry.get('last_attempt_at') or '')
+    return not last_at or (now - last_at) >= BACKFILL_RETRY_S
+
+
 def _backfill_outcome(
     citekey: str,
     returncode: int,
@@ -900,7 +918,7 @@ def _resolve_backfill_entry(entry: dict) -> dict | None:
     """
     doi = entry.get('doi') or ''
     citekey = entry.get('citekey') or ''
-    if not doi or not citekey:
+    if not doi:
         return None
     try:
         live_citekey = pdf_backlog.citekey_for_doi(doi)
@@ -909,7 +927,7 @@ def _resolve_backfill_entry(entry: dict) -> dict | None:
     if not live_citekey:
         pdf_backlog.remove(doi)
         print(
-            f'[backfill] {citekey}: removed stale backlog entry '
+            f'[backfill] {citekey or doi}: removed stale backlog entry '
             f'(record not in glean for {doi})',
             flush=True,
         )
@@ -939,19 +957,8 @@ def _start_backfill_worker() -> None:
     subprocess and let glean drive paper_intake's PdfFetcher. Logs a
     one-liner per attempt; full subprocess output is suppressed unless
     BACKFILL_VERBOSE=1 is set in the environment."""
-    import datetime
     import os
     verbose = bool(os.environ.get('BACKFILL_VERBOSE'))
-
-    def _parse_iso(ts: str) -> float:
-        if not ts:
-            return 0.0
-        try:
-            return datetime.datetime.fromisoformat(
-                ts.replace('Z', '+00:00')
-            ).timestamp()
-        except Exception:
-            return 0.0
 
     def _run_one(entry: dict) -> None:
         citekey = entry.get('citekey') or ''
@@ -1003,8 +1010,7 @@ def _start_backfill_worker() -> None:
                     entry = _resolve_backfill_entry(entry)
                     if entry is None:
                         continue
-                    last_at = _parse_iso(entry.get('last_attempt_at') or '')
-                    if last_at and (now - last_at) < BACKFILL_RETRY_S:
+                    if not _backfill_entry_due(entry, now=now):
                         continue
                     _run_one(entry)
                     # Process one entry per tick so we never queue several

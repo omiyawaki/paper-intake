@@ -95,3 +95,44 @@ def test_build_candidates_resolves_sciencedirect_pii_from_doi(monkeypatch):
         "https://www.sciencedirect.com/science/article/pii/"
         "S1290072926003157/pdfft?isDTMRedir=true&download=true"
     )
+
+
+def test_crossref_link_candidates_accept_pdf_path_with_unspecified_content_type(monkeypatch):
+    payload = {
+        "message": {
+            "link": [
+                {
+                    "URL": "https://www.tandfonline.com/doi/pdf/10.5408/17-249.1",
+                    "content-type": "unspecified",
+                    "content-version": "vor",
+                    "intended-application": "similarity-checking",
+                }
+            ]
+        }
+    }
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+    def fake_urlopen(*_, **__):
+        return FakeResponse()
+
+    monkeypatch.setattr(pdf_fetch.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(pdf_fetch.json, "load", lambda _: payload)
+
+    candidates = pdf_fetch._crossref_link_candidates("10.5408/17-249.1")
+
+    assert [
+        (candidate.label, candidate.landing_url, candidate.pdf_url)
+        for candidate in candidates
+    ] == [
+        (
+            "crossref-link",
+            "https://doi.org/10.5408/17-249.1",
+            "https://www.tandfonline.com/doi/pdf/10.5408/17-249.1",
+        )
+    ]
