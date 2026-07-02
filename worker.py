@@ -988,7 +988,8 @@ def _emit_digest_events(outcomes: list['EmailOutcome']):
             # but still have no attached PDF — either we tried and failed,
             # or we had no candidate URL to try. Reconciliation in digest.py
             # drops entries whose PDFs get attached manually later.
-            if p.status == 'added' and p.doi and not p.pdf_filename:
+            if (p.status == 'added' and p.doi and not p.pdf_filename
+                    and not (p.supersession or '').startswith('dropped')):
                 try:
                     ck = pdf_backlog.citekey_for_doi(p.doi)
                     pdf_backlog.add(

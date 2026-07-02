@@ -138,6 +138,44 @@ def test_process_verified_paper_clears_backlog_when_new_duplicate_is_dropped(
     assert "10.1175/JCLI-D-25-0569.1" in removed
 
 
+def test_digest_does_not_requeue_pdf_backlog_for_dropped_supersession(monkeypatch):
+    backlog_adds = []
+    digest_events = []
+
+    monkeypatch.setattr(worker.digest_state, "append", lambda **kwargs: digest_events.append(kwargs))
+    monkeypatch.setattr(worker.pdf_backlog, "citekey_for_doi", lambda doi: "")
+    monkeypatch.setattr(
+        worker.pdf_backlog,
+        "add",
+        lambda doi, **kwargs: backlog_adds.append((doi, kwargs)),
+    )
+
+    outcome = worker.EmailOutcome(
+        message_id="msg-1",
+        eml_path="<test>",
+        subject="Scholar",
+        paper_outcomes=[
+            worker.PaperOutcome(
+                worker.Paper(
+                    title="Stationary Rossby-wave propagation in a baroclinic atmosphere",
+                    authors_line="Ambrizzi, Tercio; Hoskins, Brian J",
+                    publisher_url="https://doi.org/10.1256/smsqj.54006",
+                ),
+                "added",
+                doi="10.1256/smsqj.54006",
+                pdf_filename=None,
+                pdf_tried=["no-candidates"],
+                supersession="dropped (existing duplicate id=Hoskins1997Stationary)",
+            )
+        ],
+    )
+
+    worker._emit_digest_events([outcome])
+
+    assert digest_events
+    assert backlog_adds == []
+
+
 def test_process_verified_paper_manual_add_still_fetches(monkeypatch):
     """manual_add (review-queue fallback) bypasses `glean add`, which never
     fetches a PDF — so worker must still fetch inline on that path."""
