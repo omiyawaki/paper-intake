@@ -27,7 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from resolver import (
     Paper, parse_alert, classify, resolve_doi, log_unknown_publisher,
     is_preprint_doi, crossref_metadata, normalize_identifier, verify_doi,
-    investigate_doi,
+    investigate_doi, blacklisted_work_type_reason,
 )
 from pdf_fetch import PdfFetcher, fetch_pdf, resolve_ams_landing_url
 from supersession import (
@@ -121,6 +121,7 @@ def is_bogus_pages(pages: str) -> bool:
 class PaperOutcome:
     paper: Paper
     status: str  # 'added' | 'duplicate' | 'skipped_preprint' | 'skipped_abstract' | 'skipped_nonpub'
+                 # | 'skipped_work_type'
                  # | 'queued_retry' | 'failed_unknown_publisher' | 'failed_verify' | 'failed_error'
     doi: Optional[str] = None
     method: str = ''
@@ -140,7 +141,8 @@ class EmailOutcome:
     @property
     def all_clean(self) -> bool:
         clean = {'added', 'duplicate', 'skipped_preprint',
-                 'skipped_abstract', 'skipped_nonpub', 'queued_retry'}
+                 'skipped_abstract', 'skipped_nonpub', 'skipped_work_type',
+                 'queued_retry'}
         return bool(self.paper_outcomes) and all(
             o.status in clean for o in self.paper_outcomes
         )
@@ -308,6 +310,14 @@ def _process_verified_paper(paper: Paper, doi: str, method: str,
     now confirms.
     """
     doi_lc = doi.lower()
+    type_meta = manual_meta if manual_meta is not None else crossref_metadata(doi)
+    type_payload = dict(type_meta or {})
+    type_payload.setdefault('title', paper.title)
+    skip_reason = blacklisted_work_type_reason(type_payload)
+    if skip_reason:
+        log(f'SKIPPED (work type): {doi} — {skip_reason}')
+        return PaperOutcome(paper, 'skipped_work_type', doi=doi,
+                            method=method, detail=skip_reason)
 
     if doi_lc in already_added_dois:
         log(f'DUPLICATE in batch: {doi} — already processed from earlier email')
@@ -789,7 +799,8 @@ def _process_retry_queue(already_added_dois: set[str], dry_run: bool,
         po = _process_verified_paper(
             paper, e.doi, e.method, already_added_dois, dry_run, fetcher)
         outcome.paper_outcomes.append(po)
-        if not dry_run and po.status in {'added', 'duplicate'}:
+        if not dry_run and po.status in {'added', 'duplicate',
+                                         'skipped_work_type'}:
             retry_queue.mark_success(e.message_id, e.doi)
         outcomes.append(outcome)
 
@@ -856,7 +867,7 @@ def _process_investigate_queue(already_added_dois: set[str], dry_run: bool,
                 paper, result.doi, method,
                 already_added_dois, dry_run, fetcher)
             outcome.paper_outcomes.append(po)
-            if po.status in {'added', 'duplicate'}:
+            if po.status in {'added', 'duplicate', 'skipped_work_type'}:
                 retry_queue.mark_success(e.message_id, e.doi)
             outcomes.append(outcome)
             continue

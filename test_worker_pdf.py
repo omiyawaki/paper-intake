@@ -4,6 +4,91 @@ from pathlib import Path
 import worker
 
 
+def test_process_verified_paper_skips_blacklisted_work_type_before_glean_add(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        worker,
+        "crossref_metadata",
+        lambda doi: {
+            "type": "book-review",
+            "title": "Book review",
+            "authors": "Reviewer, Ada",
+            "journal": "Journal of Tests",
+        },
+    )
+    monkeypatch.setattr(worker, "log", lambda *_, **__: None)
+
+    def fail_side_effect(*_, **__):
+        raise AssertionError("blacklisted work types should not touch glean")
+
+    monkeypatch.setattr(worker, "glean_find_by_title_and_doi", fail_side_effect)
+    monkeypatch.setattr(worker, "glean_quick_add", fail_side_effect)
+
+    outcome = worker._process_verified_paper(
+        worker.Paper(
+            title="Book review",
+            authors_line="Reviewer, Ada",
+            publisher_url="https://doi.org/10.1000/review",
+        ),
+        "10.1000/review",
+        "test",
+        set(),
+        False,
+        None,
+    )
+
+    assert outcome.status == "skipped_work_type"
+    assert "book review" in outcome.detail
+
+
+def test_process_verified_paper_allows_book_chapter_work_type(
+    monkeypatch,
+    tmp_path: Path,
+):
+    attached = tmp_path / "Chapter.pdf"
+    attached.write_bytes(b"%PDF-1.4\nfake\n")
+    add_calls = []
+
+    monkeypatch.setattr(
+        worker,
+        "crossref_metadata",
+        lambda doi: {
+            "type": "book-chapter",
+            "title": "Useful chapter",
+            "authors": "Author, Ada",
+            "journal": "Edited Volume",
+        },
+    )
+    monkeypatch.setattr(worker, "glean_find_by_title_and_doi", lambda *_: None)
+    monkeypatch.setattr(
+        worker,
+        "glean_quick_add",
+        lambda *args: add_calls.append(args) or ("Author2026Useful", True),
+    )
+    monkeypatch.setattr(worker, "glean_get_pages", lambda *_: "")
+    monkeypatch.setattr(worker, "glean_clear_fields", lambda *_, **__: True)
+    monkeypatch.setattr(worker, "_glean_main_attachment_path", lambda *_: str(attached))
+    monkeypatch.setattr(worker, "_check_supersession", lambda *_, **__: None)
+    monkeypatch.setattr(worker, "log", lambda *_, **__: None)
+
+    outcome = worker._process_verified_paper(
+        worker.Paper(
+            title="Useful chapter",
+            authors_line="Author, Ada",
+            publisher_url="https://doi.org/10.1000/chapter",
+        ),
+        "10.1000/chapter",
+        "test",
+        set(),
+        False,
+        None,
+    )
+
+    assert outcome.status == "added"
+    assert add_calls == [("10.1000/chapter", "Useful chapter")]
+
+
 def test_process_verified_paper_skips_fetch_when_glean_add_attached_pdf(
     monkeypatch,
     tmp_path: Path,

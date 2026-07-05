@@ -192,6 +192,46 @@ _PREPRINT_DOI_PREFIXES = {
 }
 
 
+_PROCEEDINGS_WORK_TYPES = {
+    'proceedings-article',
+    'proceedings-series',
+    'proceedings',
+}
+_BOOK_REVIEW_TITLE_RE = re.compile(
+    r'^\s*(?:\[?\s*)?book\s+reviews?\b',
+    re.IGNORECASE,
+)
+
+
+def blacklisted_work_type_reason(metadata_or_type) -> Optional[str]:
+    """Return a skip reason for work categories we never want to intake.
+
+    Book chapters are intentionally allowed; edited-volume chapters can be
+    useful primary scholarly material. Book reviews and conference/proceedings
+    records are not useful targets for this library.
+    """
+    title = ''
+    if isinstance(metadata_or_type, dict):
+        work_type = (
+            metadata_or_type.get('type')
+            or metadata_or_type.get('work_type')
+            or ''
+        )
+        title = metadata_or_type.get('title') or ''
+    else:
+        work_type = getattr(metadata_or_type, 'work_type', '')
+        if not work_type:
+            work_type = getattr(metadata_or_type, 'type', '')
+        title = getattr(metadata_or_type, 'title', '') or ''
+    work_type = str(work_type).strip().lower()
+
+    if work_type == 'book-review' or _BOOK_REVIEW_TITLE_RE.match(title):
+        return 'book review work type/title'
+    if work_type in _PROCEEDINGS_WORK_TYPES:
+        return f'conference/proceedings work type: {work_type}'
+    return None
+
+
 def is_preprint_doi(doi: str) -> bool:
     """Best-effort: does this DOI belong to a preprint server?"""
     if not doi:
@@ -421,7 +461,7 @@ def doi_from_page(url: str, timeout: float = 10.0) -> Optional[str]:
 def crossref_metadata(doi: str, timeout: float = 10.0) -> Optional[dict]:
     """Fetch title + authors + journal + abstract for a DOI from CrossRef.
 
-    Returns dict with keys: title, authors, journal, abstract, year.
+    Returns dict with keys: title, authors, journal, abstract, year, type.
     None on failure. Abstract may be empty if CrossRef has no abstract for
     the DOI (common for older or non-Crossref-deposited papers).
     """
@@ -464,6 +504,7 @@ def crossref_metadata(doi: str, timeout: float = 10.0) -> Optional[dict]:
         'journal': journal,
         'abstract': abstract,
         'year': year,
+        'type': msg.get('type') or '',
     }
 
 

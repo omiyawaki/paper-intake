@@ -62,6 +62,7 @@ PRIORITY = [
     ('rss', 'no_doi'),
     ('scholar', 'skipped_abstract'),
     ('scholar', 'skipped_nonpub'),
+    ('scholar', 'skipped_work_type'),
     ('scholar', 'skipped_preprint'),
 ]
 
@@ -84,6 +85,7 @@ STATUS_STYLE = {
     'skip':                      ('muted', '·', 'skip'),
     'skipped_abstract':          ('muted', '·', 'abstract'),
     'skipped_nonpub':            ('muted', '·', 'nonpub'),
+    'skipped_work_type':         ('muted', '·', 'work type'),
     'skipped_preprint':          ('muted', '·', 'preprint'),
     'no_doi':                    ('muted', '?', 'no-doi'),
 }

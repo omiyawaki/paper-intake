@@ -55,6 +55,20 @@ def test_theconversation_is_nonpub():
     assert resolver.classify(paper) == "nonpub"
 
 
+def test_work_type_blacklist_blocks_reviews_and_proceedings_but_not_book_chapters():
+    assert resolver.blacklisted_work_type_reason({"type": "book-review"})
+    assert resolver.blacklisted_work_type_reason({
+        "type": "journal-article",
+        "title": "Book Review: Dynamics of the Tropical Atmosphere",
+    })
+    assert resolver.blacklisted_work_type_reason({"type": "proceedings-article"})
+    assert resolver.blacklisted_work_type_reason({"type": "proceedings-series"})
+    assert resolver.blacklisted_work_type_reason({"type": "proceedings"})
+
+    assert resolver.blacklisted_work_type_reason({"type": "book-chapter"}) is None
+    assert resolver.blacklisted_work_type_reason({"type": "journal-article"}) is None
+
+
 def test_investigate_normalizes_legacy_doi_format_suffix(monkeypatch):
     calls = []
 

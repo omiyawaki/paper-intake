@@ -53,6 +53,7 @@ class PaperMeta:
     journal: str = ''
     abstract: str = ''
     doi: str = ''
+    work_type: str = ''
 
 
 @dataclass

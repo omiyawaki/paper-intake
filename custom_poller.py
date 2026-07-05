@@ -32,7 +32,9 @@ from cadence import (
     DEFAULT_MIN, DEFAULT_MAX, DEFAULT_FALLBACK,
 )
 from relevance_filter import PaperMeta, Verdict, classify_paper
-from resolver import normalize_identifier, crossref_metadata
+from resolver import (
+    blacklisted_work_type_reason, normalize_identifier, crossref_metadata,
+)
 import digest_state
 import pdf_backlog
 from routing import journal_from_feed, route_save, route_maybe, route_skip
@@ -172,10 +174,12 @@ def entry_to_paper_meta(entry, feed_meta: dict,
 
     doi = extract_doi_from_entry(entry)
     journal = feed_meta.get('journal') or journal_from_feed(feed_meta['url'])
+    work_type = ''
 
-    if enrich and doi and (not abstract or not authors or not journal):
+    if enrich and doi:
         cr = crossref_metadata(doi)
         if cr:
+            work_type = cr.get('type', '')
             if not abstract:
                 abstract = cr.get('abstract', '')
             if not authors:
@@ -184,7 +188,8 @@ def entry_to_paper_meta(entry, feed_meta: dict,
                 journal = cr.get('journal', '')
 
     return PaperMeta(title=title, authors=authors, journal=journal,
-                     abstract=abstract, doi=doi or ''), doi
+                     abstract=abstract, doi=doi or '',
+                     work_type=work_type), doi
 
 
 def _entry_pub_ts(entry) -> Optional[float]:
@@ -321,6 +326,22 @@ def poll_one_feed(feed: dict, state: dict, dry_run: bool,
                 _log(f'WARN: digest_state.append failed: {e}')
             continue
         try:
+            skip_reason = blacklisted_work_type_reason(meta)
+            if skip_reason:
+                verdict = Verdict(
+                    decision='skip',
+                    confidence='high',
+                    reason=skip_reason,
+                )
+                outcome = _route(
+                    meta, doi, verdict, entry.get('link') or url, dry_run)
+                if outcome.startswith('save'):
+                    counts['save'] += 1
+                elif outcome == 'maybe':
+                    counts['maybe'] += 1
+                else:
+                    counts['skip'] += 1
+                continue
             verdict = classify_paper(meta, backend=backend)
         except Exception as e:
             counts['error'] += 1
