@@ -889,6 +889,30 @@ def _mark_backfill_subprocess_failure(entry: dict, detail: str) -> None:
     )
 
 
+def _record_backfill_attempt_result(
+    entry: dict,
+    *,
+    outcome: str,
+    detail: str,
+    returncode: int,
+) -> None:
+    if returncode != 0:
+        _mark_backfill_subprocess_failure(entry, detail)
+        return
+    if outcome in {'attached', 'queued', 'skipped'}:
+        return
+    doi = entry.get('doi') or ''
+    citekey = entry.get('citekey') or ''
+    if not doi and not citekey:
+        return
+    pdf_backlog.add(
+        doi,
+        title=entry.get('title') or '',
+        citekey=citekey,
+        tried=['backfill-failed'],
+    )
+
+
 def _bounded_pdf_subprocess_env() -> dict[str, str]:
     """Env for a subprocess that does a best-effort Playwright PDF fetch.
 
@@ -982,8 +1006,12 @@ def _start_backfill_worker() -> None:
             r.stdout or '',
             r.stderr or '',
         )
-        if r.returncode != 0:
-            _mark_backfill_subprocess_failure(entry, detail)
+        _record_backfill_attempt_result(
+            entry,
+            outcome=outcome,
+            detail=detail,
+            returncode=r.returncode,
+        )
         suffix = f' ({detail})' if r.returncode != 0 else ''
         print(f'[backfill] {citekey}: {outcome}{suffix}', flush=True)
         if verbose:

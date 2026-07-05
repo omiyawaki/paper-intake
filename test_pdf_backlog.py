@@ -481,6 +481,65 @@ def test_mark_backfill_subprocess_failure_updates_backlog(monkeypatch):
     ]
 
 
+def test_record_backfill_attempt_marks_zero_exit_failures(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        pdf_backlog_server.pdf_backlog,
+        "add",
+        lambda doi, **kwargs: calls.append((doi, kwargs)),
+    )
+    entry = {
+        "doi": "10.1007/978-1-4757-3069-2",
+        "title": "Advanced Mathematical Methods for Scientists and Engineers I",
+        "citekey": "Bender1999Advanced",
+    }
+
+    pdf_backlog_server._record_backfill_attempt_result(
+        entry,
+        outcome="failed",
+        detail="failed\tBender1999Advanced\t10.1007/978-1-4757-3069-2",
+        returncode=0,
+    )
+
+    assert calls == [
+        (
+            "10.1007/978-1-4757-3069-2",
+            {
+                "title": (
+                    "Advanced Mathematical Methods for Scientists "
+                    "and Engineers I"
+                ),
+                "citekey": "Bender1999Advanced",
+                "tried": ["backfill-failed"],
+            },
+        )
+    ]
+
+
+def test_record_backfill_attempt_leaves_successful_outcomes_alone(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        pdf_backlog_server.pdf_backlog,
+        "add",
+        lambda doi, **kwargs: calls.append((doi, kwargs)),
+    )
+    entry = {
+        "doi": "10.1029/2020gl089074",
+        "title": "Climate Sensitivity Increases",
+        "citekey": "BlochJohnson2021Climate",
+    }
+
+    for outcome in ("attached", "queued", "skipped"):
+        pdf_backlog_server._record_backfill_attempt_result(
+            entry,
+            outcome=outcome,
+            detail="",
+            returncode=0,
+        )
+
+    assert calls == []
+
+
 def test_resolve_backfill_entry_removes_stale_missing_glean_record(monkeypatch):
     removed = []
 
