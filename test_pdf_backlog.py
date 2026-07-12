@@ -647,6 +647,60 @@ def test_backfill_due_skips_deterministic_no_candidate_entries():
     ) is False
 
 
+def test_next_backfill_entry_prioritizes_never_attempted_then_oldest_attempt():
+    entries = [
+        {
+            "doi": "10.1038/recent",
+            "citekey": "Recent1999Paper",
+            "last_attempt_at": "2026-07-11T20:00:00Z",
+            "tried": ["nature-articles-pdf"],
+        },
+        {
+            "doi": "10.5194/egusphere-2026-3001",
+            "citekey": "Seo2026Correction",
+            "last_attempt_at": None,
+            "tried": [],
+        },
+        {
+            "doi": "10.1016/old",
+            "citekey": "Old1984Paper",
+            "last_attempt_at": "2026-07-05T20:00:00Z",
+            "tried": ["sciencedirect-pdfft"],
+        },
+    ]
+
+    selected = pdf_backlog_server._next_backfill_entry(
+        entries,
+        now=1_783_800_000.0,
+    )
+
+    assert selected["citekey"] == "Seo2026Correction"
+
+
+def test_next_backfill_entry_uses_oldest_attempt_after_unattempted_are_gone():
+    entries = [
+        {
+            "doi": "10.1038/recent",
+            "citekey": "Recent1999Paper",
+            "last_attempt_at": "2026-07-11T20:00:00Z",
+            "tried": ["nature-articles-pdf"],
+        },
+        {
+            "doi": "10.1016/old",
+            "citekey": "Old1984Paper",
+            "last_attempt_at": "2026-07-05T20:00:00Z",
+            "tried": ["sciencedirect-pdfft"],
+        },
+    ]
+
+    selected = pdf_backlog_server._next_backfill_entry(
+        entries,
+        now=1_783_800_000.0,
+    )
+
+    assert selected["citekey"] == "Old1984Paper"
+
+
 def test_bounded_pdf_subprocess_env_uses_short_browser_timeouts(monkeypatch):
     monkeypatch.delenv("PAPER_INTAKE_PDF_TIMEOUT_MS", raising=False)
     monkeypatch.delenv("PAPER_INTAKE_PDF_LANDING_WAIT_MS", raising=False)

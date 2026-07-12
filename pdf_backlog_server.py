@@ -858,6 +858,26 @@ def _backfill_entry_due(entry: dict, *, now: float) -> bool:
     return not last_at or (now - last_at) >= BACKFILL_RETRY_S
 
 
+def _next_backfill_entry(entries: list[dict], *, now: float) -> dict | None:
+    """Choose the least-recently-attempted eligible backlog entry."""
+    eligible = [
+        entry for entry in entries
+        if entry.get('citekey')
+        and entry.get('doi')
+        and _backfill_entry_due(entry, now=now)
+    ]
+    if not eligible:
+        return None
+    return min(
+        eligible,
+        key=lambda entry: (
+            _parse_backfill_iso(entry.get('last_attempt_at') or ''),
+            entry.get('added_at') or '',
+            entry.get('citekey') or '',
+        ),
+    )
+
+
 def _backfill_outcome(
     citekey: str,
     returncode: int,
@@ -1027,24 +1047,13 @@ def _start_backfill_worker() -> None:
             try:
                 data = pdf_backlog.list_entries()
                 now = time.time()
-                for entry in data:
-                    citekey = entry.get('citekey') or ''
-                    doi = entry.get('doi') or ''
-                    if not citekey or not doi:
-                        # Skip no-DOI entries (books / non-DOI items) and
-                        # empty-citekey entries (caller will heal those
-                        # at /attach time when a real PDF arrives).
-                        continue
+                entry = _next_backfill_entry(data, now=now)
+                if entry is not None:
                     entry = _resolve_backfill_entry(entry)
-                    if entry is None:
-                        continue
-                    if not _backfill_entry_due(entry, now=now):
-                        continue
-                    _run_one(entry)
-                    # Process one entry per tick so we never queue several
-                    # Chromium launches in parallel; the next tick picks
-                    # up the next eligible entry.
-                    break
+                    if entry is not None:
+                        _run_one(entry)
+                # Process one entry per tick so we never launch several
+                # Chromium instances in parallel.
             except Exception as e:
                 print(f'[backfill] loop error: {e}', flush=True)
             time.sleep(BACKFILL_TICK_S)
