@@ -4,43 +4,45 @@ Use this policy for any project that runs Python on Osamu's local macOS
 machines: `main`, `home`, and `work`. Python on NCAR Derecho has its own rules
 at the bottom.
 
-The goal is one shared, predictable Python setup across machines so envs
-don't accumulate per project.
+The goal is one dependency manager and reproducible environments across
+machines, without accumulating hand-maintained Python installations.
 
 ## Canonical layout
 
-- A single mamba install via Homebrew `micromamba`, exposed as `mamba`.
-- One env root prefix: `MAMBA_ROOT_PREFIX="$HOME/mamba"`. Never use
-  micromamba's default `~/.local/share/mamba/envs/`. If you find envs
-  there, rebuild them under `~/mamba/envs/` from an explicit spec.
-- Two shared envs cover most work:
+- A single standalone Pixi install via Homebrew. Do not install Conda,
+  Mamba, or Micromamba locally alongside it.
+- The shared workspace and lockfile live in
+  `~/tools/bringup/python-env/{pixi.toml,pixi.lock}`. Materialized
+  environments live under its `.pixi/envs/` directory.
+- Two named environments in that workspace cover common work:
   - `scientific`: numpy, scipy, xarray, pandas, matplotlib, netcdf4, h5py,
     dask, pyproj, shapely, rasterio, scikit-image, laspy, pillow, ipython.
     Python 3.14. For geospatial and numerical work.
   - `tools`: textual, typer, ruamel.yaml, httpx, networkx, pybtex, libtmux,
     pyvis, feedparser, ipython. Python 3.14. Hosts editable installs of
-    `~/tools/{glean, prospect, tui-test, personify-entry}` via
-    `mamba run -n tools pip install -e <repo>`.
-- `osrs-tools` (Python 3.9) and `osrswiki-tools` (Python 3.11) are
-  long-lived specialized envs and are not interchangeable with the two
-  above.
-- The shell init block in `~/.zshrc` is the one written by
-  `micromamba shell init --shell zsh --root-prefix ~/mamba`. Don't
-  hand-edit the block.
+    `~/tools/{glean, prospect, tui-test, personify-entry}` as editable
+    PyPI dependencies.
+- Install or repair both with
+  `bash ~/tools/bringup/bin/setup-python-env.sh`.
+- Use `pixi shell -m ~/tools/bringup/python-env -e <env>` interactively
+  and `pixi run -m ~/tools/bringup/python-env -e <env> <command>` in
+  scripts.
 
-## Don't create per-project `.venv`s
+## Prefer locked Pixi workspaces over unmanaged `.venv`s
 
-Per-project `.venv` directories drift between machines, duplicate big
-dependency trees, and break in git worktrees that don't have a `.venv`.
+Do not create a project `.venv` with `python -m venv` or manage one directly
+with `pip`. Pixi's project-local `.pixi` directory is disposable state backed
+by a committed manifest and lockfile, and Pixi's shared cache avoids storing a
+full independent copy of every package.
 
 - For numerical or geospatial work, use `scientific`.
-- For TUIs and CLI tools, use `tools` with `pip install -e` of the local
-  source repo.
-- If a project genuinely needs a different Python version or an
-  incompatible package set, create a named env under `~/mamba/envs/` and
-  document it in this policy.
-- Existing `.venv` directories that predate the shared envs may stay until
-  the project is migrated. New `.venv` directories should not be created.
+- For TUIs and CLI tools, add the local source repo as an editable PyPI
+  dependency of the `tools` feature.
+- If a project needs a different Python version, an incompatible package set,
+  or reproducibility beyond the shared environment, give the project its own
+  `pixi.toml` and commit both `pixi.toml` and `pixi.lock`.
+- Existing `.venv` or Conda environments may stay only until the project is
+  migrated and verified with `pixi install --frozen`.
 
 ## Resolve Python at runtime in scripts
 
@@ -52,8 +54,8 @@ PYTHON_BIN="${MYAPP_PYTHON:-}"
 if [[ -z "$PYTHON_BIN" ]]; then
   if [[ -x "$PROJECT_ROOT/.venv/bin/python" ]]; then
     PYTHON_BIN="$PROJECT_ROOT/.venv/bin/python"
-  elif [[ -x "$HOME/mamba/envs/scientific/bin/python" ]]; then
-    PYTHON_BIN="$HOME/mamba/envs/scientific/bin/python"
+  elif [[ -x "$HOME/tools/bringup/python-env/.pixi/envs/scientific/bin/python" ]]; then
+    PYTHON_BIN="$HOME/tools/bringup/python-env/.pixi/envs/scientific/bin/python"
   elif command -v python3 >/dev/null 2>&1; then
     PYTHON_BIN="$(command -v python3)"
   else
@@ -63,9 +65,9 @@ if [[ -z "$PYTHON_BIN" ]]; then
 fi
 ```
 
-Replace `scientific` with the env the script actually needs. `mamba run -n
-<env> python …` works too and is slightly cleaner when the script is
-short.
+Replace `scientific` with the environment the script actually needs. For a
+Pixi project, prefer `pixi run <task>` so the command is declared alongside
+its dependencies.
 
 ## `~/.local/bin/*` wrappers are generated
 
@@ -78,7 +80,8 @@ reverted on the next invocation.
   `~/tools/tool-sync/tool-sync.py`.
 - Commit and push the change so the other machine's `tool-sync` pulls it
   on next invocation.
-- The wrapper chain should prefer `~/mamba/envs/tools/bin/<cmd>` first,
+- The wrapper chain should prefer
+  `~/tools/bringup/python-env/.pixi/envs/tools/bin/<cmd>` first,
   then the project `.venv`, then `/usr/bin/python3 -m <module>` as the
   stdlib-only fallback.
 
@@ -95,25 +98,16 @@ Don't `pip install --user` into it, don't replace it, don't symlink it.
 The packages it imports (feedparser, pillow, openpyxl, etc.) live under
 `~/Library/Python/3.9/lib/python/site-packages` and should stay there.
 
-## Homebrew `micromamba` periodic upgrade
+## Homebrew Pixi upgrades
 
-The Homebrew bottle for `micromamba` links against rolling C++
-dependencies (simdjson, fmt, libsolv). When simdjson bumps SOVERSION,
-existing micromamba bottles stop loading with:
-
-```text
-dyld[…]: Library not loaded: /opt/homebrew/opt/simdjson/lib/libsimdjson.NN.dylib
-  Referenced from: /opt/homebrew/Cellar/micromamba/X.Y.Z/lib/libmamba.M.dylib
-```
-
-Recovery is one command:
+Keep the standalone manager current with:
 
 ```bash
-brew update && brew upgrade micromamba
+brew update && brew upgrade pixi
 ```
 
-Don't switch to miniforge3 or conda over this. The shared envs and the
-`~/.zshrc` init block both keep working through the upgrade.
+Upgrading Pixi does not update project dependencies. Change a manifest and
+regenerate its lockfile deliberately when dependency updates are wanted.
 
 ## Don't run `brew` over non-interactive SSH on `home`
 
@@ -141,14 +135,13 @@ install.
 
 ## Adding a new env
 
-When a new persistent env is created:
+When a new persistent environment is needed:
 
-1. Place it under `~/mamba/envs/<name>/` on both machines.
-2. Add the env name, Python version, and intended use to the canonical
-   list at the top of this policy.
-3. If the env is for a tool with a `~/.local/bin/` wrapper, update the
-   wrapper generator in `~/tools/tool-sync/tool-sync.py` to prefer the
-   new env's bin.
+1. Prefer a `pixi.toml` and `pixi.lock` in the owning project.
+2. Add it to the shared `bringup/python-env` workspace only when several
+   unrelated local projects genuinely share it.
+3. If it backs a `~/.local/bin/` wrapper, update the wrapper generator in
+   `~/tools/tool-sync/tool-sync.py` to prefer the new environment's bin.
 
 # External-Facing Prose Registry
 

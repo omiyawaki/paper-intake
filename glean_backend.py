@@ -27,8 +27,8 @@ from typing import Optional
 
 def _default_glean_python() -> str:
     candidates = [
-        Path.home() / "tools" / "glean" / ".venv" / "bin" / "python",
-        Path.home() / "mamba" / "envs" / "tools" / "bin" / "python",
+        Path.home() / "tools" / "bringup" / "python-env" / ".pixi" /
+        "envs" / "tools" / "bin" / "python",
     ]
     for candidate in candidates:
         if candidate.exists():
