@@ -6,7 +6,8 @@ depends on, rewritten to talk to glean via its CLI (for writes) and its
 SQLite index (for fast reads).
 
 Reads: open glean's SQLite index read-only.
-Writes: shell out to `glean` CLI (stable interface contract).
+Writes: invoke `glean` through the signed Tools Python Runner (stable CLI
+contract and a direct, privacy-authorized Python child).
 
 Library and index locations are read from GLEAN_LIBRARY / GLEAN_INDEX if
 set, matching glean CLI's convention — useful for tests.
@@ -20,23 +21,39 @@ import re
 import shutil
 import sqlite3
 import subprocess
-import sys
+from datetime import date
 from pathlib import Path
 from typing import Optional
 
 
 def _default_glean_python() -> str:
-    candidates = [
+    candidate = (
         Path.home() / "tools" / "bringup" / "python-env" / ".pixi" /
-        "envs" / "tools" / "bin" / "python",
-    ]
-    for candidate in candidates:
-        if candidate.exists():
-            return str(candidate)
-    return sys.executable
+        "envs" / "tools" / "bin" / "python"
+    )
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    raise RuntimeError(
+        "the shared Pixi tools interpreter is unavailable at "
+        f"{candidate}; run ~/tools/bringup/bin/setup-python-env.sh"
+    )
+
+
+def _default_glean_runner() -> str:
+    candidate = (
+        Path.home() / "Applications" / "ToolsPythonRunner.app" /
+        "Contents" / "MacOS" / "ToolsPythonRunner"
+    )
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    raise RuntimeError(
+        "the signed Tools Python Runner is unavailable at "
+        f"{candidate}; run ~/tools/bringup/bin/install-tools-python-runner"
+    )
 
 
 GLEAN_PYTHON = os.environ.get("GLEAN_PYTHON", _default_glean_python())
+GLEAN_RUNNER = os.environ.get("GLEAN_RUNNER", _default_glean_runner())
 GLEAN_LIBRARY = Path(os.environ.get(
     "GLEAN_LIBRARY", str(Path.home() / "Documents" / "glean"),
 )).expanduser()
@@ -45,7 +62,7 @@ GLEAN_INDEX = Path(os.environ.get(
     str(Path.home() / "Library" / "Caches" / "glean" / "index.sqlite"),
 )).expanduser()
 
-_CLI = [GLEAN_PYTHON, "-m", "glean.cli"]
+_CLI = [GLEAN_RUNNER, "glean-cli"]
 _TIMEOUT = 60.0
 _ADD_TIMEOUT = 180.0
 
@@ -62,13 +79,25 @@ _ADD_PDF_TIMEOUT_MS = 20000
 _ADD_PDF_LANDING_WAIT_MS = 1000
 
 
+def glean_subprocess_env(
+    env: Optional[dict[str, str]] = None,
+) -> dict[str, str]:
+    """Return an isolated environment copy for a signed Glean subprocess.
+
+    The signed runner starts Glean's Pixi interpreter as its direct child so
+    launchd privacy attribution survives nested Paper Intake work. No
+    cross-version ``PYTHONPATH`` graft is added here.
+    """
+    return os.environ.copy() if env is None else dict(env)
+
+
 def _run(*args: str, timeout: float = _TIMEOUT,
          env: Optional[dict[str, str]] = None) -> tuple[int, str, str]:
     """Invoke the glean CLI. Returns (returncode, stdout_stripped, stderr_stripped)."""
     r = subprocess.run(
         _CLI + list(args),
         capture_output=True, text=True, timeout=timeout,
-        env=env if env is not None else os.environ.copy(),
+        env=glean_subprocess_env(env),
     )
     return r.returncode, r.stdout.strip(), r.stderr.strip()
 
@@ -228,14 +257,18 @@ def glean_quick_add(doi: str, title: str = "") -> tuple[Optional[str], bool]:
 
     was_added=True when glean created a new record (exit 0).
     was_added=False when a duplicate already existed (exit 4; citekey still returned).
-    Returns (None, False) on resolve/network/validation failure.
+    Raises RuntimeError with the CLI diagnostic on resolve, network, runtime,
+    or validation failure.
     """
-    rc, out, _ = _run("add", "--quiet", doi, timeout=_ADD_TIMEOUT, env=_add_env())
-    if rc == 0:
-        return (out or None), True
-    if rc == 4:
-        return (out or None), False
-    return None, False
+    rc, out, err = _run(
+        "add", "--quiet", doi, timeout=_ADD_TIMEOUT, env=_add_env())
+    if rc in {0, 4}:
+        if not out:
+            raise RuntimeError(
+                f"glean add exited {rc} without returning a citekey")
+        return out, rc == 0
+    detail = err or out or "no diagnostic output"
+    raise RuntimeError(f"glean add exited {rc}: {detail}")
 
 
 def _split_review_authors(authors_line: str) -> list[dict[str, Optional[str]]]:
@@ -314,87 +347,53 @@ def glean_manual_add(
         return existing, False
 
     authors = _split_review_authors(authors_line)
-    payload = {
-        "library": str(GLEAN_LIBRARY),
-        "index": str(GLEAN_INDEX),
-        "doi": doi,
-        "title": title,
-        "authors": authors,
-        "year": year,
-        "journal": journal,
-        "url": url,
-    }
-    code = r'''
-import json
-import sys
-from datetime import date
-from pathlib import Path
-
-from glean.citekey import disambiguate, generate, is_valid
-from glean.index import Index
-from glean.schema import Author, Record, validate
-from glean.store import Library
-
-payload = json.loads(sys.stdin.read())
-authors = [
-    Author(family=a["family"], given=a.get("given"))
-    for a in payload.get("authors", [])
-    if a.get("family")
-]
-if not payload.get("title") or not authors or not payload.get("year"):
-    print("missing title, authors, or year", file=sys.stderr)
-    sys.exit(6)
-
-lib = Library(Path(payload["library"]))
-idx = Index(lib, Path(payload["index"]))
-conn = idx.connect()
-existing = conn.execute(
-    "SELECT citekey FROM records WHERE lower(doi) = lower(?)",
-    (payload["doi"],),
-).fetchone()
-if existing:
-    print(existing[0])
-    sys.exit(4)
-
-existing_citekeys = {row[0] for row in conn.execute("SELECT citekey FROM records")}
-base = generate(authors[0].family, int(payload["year"]), payload["title"])
-if not is_valid(base):
-    base = f"Record{abs(hash(payload['doi'])) % 1_000_000}"
-citekey = disambiguate(base, existing_citekeys)
-
-record = Record(
-    citekey=citekey,
-    type="preprint" if payload["doi"].startswith("10.48550/arXiv.") else "journal-article",
-    title=payload["title"],
-    authors=authors,
-    year=int(payload["year"]),
-    doi=payload["doi"],
-    journal=payload.get("journal") or None,
-    url=payload.get("url") or None,
-    source="review_queue",
-    source_fetched_at=date.today(),
-)
-validate(record)
-lib.save(record)
-idx._upsert(record)
-print(citekey)
-'''
     try:
-        r = subprocess.run(
-            [GLEAN_PYTHON, "-c", code],
-            input=json.dumps(payload),
-            capture_output=True,
-            text=True,
-            timeout=_TIMEOUT,
-            env=os.environ.copy(),
+        from glean.citekey import disambiguate, generate, is_valid
+        from glean.index import Index
+        from glean.schema import Author, Record, validate
+        from glean.store import Library
+
+        parsed_authors = [
+            Author(family=author["family"], given=author.get("given"))
+            for author in authors
+            if author.get("family")
+        ]
+        if not title or not parsed_authors or not year:
+            return None, False
+        library = Library(GLEAN_LIBRARY)
+        index = Index(library, GLEAN_INDEX)
+        connection = index.connect()
+        existing = connection.execute(
+            "SELECT citekey FROM records WHERE lower(doi) = lower(?)",
+            (doi,),
+        ).fetchone()
+        if existing:
+            return existing[0], False
+        existing_citekeys = {
+            row[0] for row in connection.execute("SELECT citekey FROM records")
+        }
+        base = generate(parsed_authors[0].family, int(year), title)
+        if not is_valid(base):
+            base = f"Record{abs(hash(doi)) % 1_000_000}"
+        citekey = disambiguate(base, existing_citekeys)
+        record = Record(
+            citekey=citekey,
+            type="preprint" if doi.startswith("10.48550/arXiv.") else "journal-article",
+            title=title,
+            authors=parsed_authors,
+            year=int(year),
+            doi=doi,
+            journal=journal or None,
+            url=url or None,
+            source="review_queue",
+            source_fetched_at=date.today(),
         )
+        validate(record)
+        library.save(record)
+        index._upsert(record)
     except Exception:
         return None, False
-    if r.returncode == 0:
-        return (r.stdout.strip() or None), True
-    if r.returncode == 4:
-        return (r.stdout.strip() or None), False
-    return None, False
+    return citekey, True
 
 
 def glean_set_doi(citekey: str, doi: str) -> bool:

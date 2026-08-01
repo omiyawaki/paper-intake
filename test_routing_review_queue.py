@@ -72,7 +72,7 @@ def test_route_maybe_does_not_append_duplicate_queue_doi():
 - **Verdict**: maybe (medium) - 2026-05-17 12:00 UTC
 - **Reasoning**: Worth a look.
 
-To accept: `python3 ~/tools/paper_intake/worker.py --add "10.1/DUPLICATE"`
+To accept: `paper-intake add "10.1/DUPLICATE"`
 """
         )
         try:

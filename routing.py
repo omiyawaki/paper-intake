@@ -20,6 +20,7 @@ from typing import Optional
 
 from relevance_filter import PaperMeta, Verdict
 import review_queue
+from glean_backend import GLEAN_RUNNER
 
 TOOL_DIR = os.path.dirname(os.path.abspath(__file__))
 WORKER_PATH = os.path.join(TOOL_DIR, 'worker.py')
@@ -58,7 +59,7 @@ def _ts() -> str:
 
 def route_save(meta: PaperMeta, doi: str, verdict: Verdict) -> bool:
     """Invoke worker.py --add <doi>. Returns True on success."""
-    cmd = ['/usr/bin/python3', WORKER_PATH, '--add', doi]
+    cmd = [GLEAN_RUNNER, 'paper-add', doi]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
     except Exception as e:
@@ -117,8 +118,7 @@ def route_maybe(meta: PaperMeta, verdict: Verdict, link: str = ""):
         f'- **Journal**: {meta.journal}\n'
         f'- **Verdict**: maybe ({verdict.confidence}) — {ts}\n'
         f'- **Reasoning**: {verdict.reason}\n'
-        f'\nTo accept: `python3 ~/tools/paper_intake/worker.py '
-        f'--add "{meta.doi}"`\n'
+        f'\nTo accept: `paper-intake add "{meta.doi}"`\n'
     )
     with open(REVIEW_QUEUE_PATH, 'a') as f:
         f.write(entry)

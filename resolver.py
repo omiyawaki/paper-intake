@@ -764,7 +764,7 @@ cross-check via CrossRef.
 3. Add a new entry to `publishers.json` with a validated pattern, filling \
 in `sample_url`, `sample_doi`, `last_verified` (today), and any quirks in \
 `notes`.
-4. Verify the pattern by running `python3 resolver.py fixtures/<the-eml>` \
+4. Verify the pattern by running `paper-intake resolver.py fixtures/<the-eml>` \
 and confirming the DOI round-trips through CrossRef.
 5. Re-run the worker so the queued email is processed.
 

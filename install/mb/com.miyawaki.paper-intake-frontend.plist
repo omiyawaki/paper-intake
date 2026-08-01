@@ -15,8 +15,8 @@
 
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/bin/python3</string>
-        <string>/Users/miyawaki/tools/paper_intake/frontend.py</string>
+        <string>/Users/miyawaki/Applications/ToolsPythonRunner.app/Contents/MacOS/ToolsPythonRunner</string>
+        <string>paper-frontend</string>
     </array>
 
     <key>RunAtLoad</key>

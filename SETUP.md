@@ -1,7 +1,9 @@
 # Paper intake workflow — setup
 
-The active backend is `work`, because Union's network has journal access
-that `home` does not. `home` should not run paper_intake LaunchAgents.
+The active **publisher** backend is `work`, because Union's network has
+journal access that `home` does not. `home` runs only the **archive
+worker** (Sci-Hub / LibGen / Anna's Archive) for older papers that
+publishers will not serve; campus blacklists those hosts.
 
 Two intake sources, one downstream pipeline:
 
@@ -47,8 +49,26 @@ Two intake sources, one downstream pipeline:
 `install/install.sh` dispatches by `LocalHostName`:
 
 - `work`: installs the poller, digest, inbox watcher, and backlog server.
-- `home`: disables stale paper_intake LaunchAgents and installs no backend jobs.
+- `home`: installs the archive worker only; disables publisher-backend jobs.
 - `mb`: keeps the legacy local frontend role if that machine name is used.
+
+### Archive handoff (home)
+
+After deploy of the archive feature on work:
+
+```bash
+# on work
+paper-intake migrate_archive_pending.py   # route existing pile
+# restart backlog server launchd so /api/archive-queue is live
+
+# on home
+./install/install.sh   # installs com.miyawaki.paper-intake-archive-worker
+paper-intake archive_worker.py --dry-run
+paper-intake archive_worker.py --once
+tail -f ~/Library/Logs/paper-intake-archive-worker.stdout.log
+```
+
+Queue API: `GET http://work.tail5169ee.ts.net:8765/api/archive-queue`
 
 The installed work-side launchd job (`com.miyawaki.paperintake.plist`) runs
 `custom_poller.py --tick` every 5 minutes. The poller:
@@ -68,33 +88,44 @@ seen (stored in `feed_state.json`). Sleep catch-up works automatically.
 
 ```bash
 # Force a poll right now
-python3 ~/tools/paper_intake/custom_poller.py --tick
+paper-intake custom_poller.py --tick
 
 # Inspect the current schedule for all your feeds
-python3 ~/tools/paper_intake/custom_poller.py --status
+paper-intake custom_poller.py --status
 
 # Recompute cadences from observed history after a while
-python3 ~/tools/paper_intake/custom_poller.py --learn-cadence
+paper-intake custom_poller.py --learn-cadence
 ```
 
 ## Continuous learning loop
 
 When you accept a `maybe` (via `worker.py --add <doi>`), the worker writes the override to `decisions.jsonl`. To explicitly reject:
 ```bash
-python3 ~/tools/paper_intake/decisions.py reject <doi>
-python3 ~/tools/paper_intake/decisions.py show -n 20
+paper-intake decisions reject <doi>
+paper-intake decisions show -n 20
 ```
 The relevance filter reads the most recent ~12 decisions on every call as few-shot calibration. To regenerate the topic profile after substantial library growth:
 ```bash
-python3 ~/tools/paper_intake/build_interests.py --bootstrap 3
+paper-intake build-interests --bootstrap 3
 ```
 `interests_context.md` is hand-curated and never auto-regenerated.
 
 ## Dependencies
 
 ```bash
-pip3 install playwright feedparser
-/usr/bin/python3 -m playwright install chromium
+~/tools/bringup/bin/setup-python-env.sh
+~/tools/bringup/python-env/.pixi/envs/tools/bin/python -m playwright install chromium
+```
+
+Paper Intake, Playwright, feedparser, Glean, and their dependencies stay in the
+locked Pixi `tools` environment. LaunchAgents run that interpreter directly
+through the signed `~/Applications/ToolsPythonRunner.app`, which supplies a
+stable macOS privacy identity while keeping Python as a replaceable child
+runtime. After installing the app, grant it Full Disk Access once and verify
+the actual launchd context with:
+
+```bash
+~/tools/bringup/bin/check-python-runtime-migration --launchd-privacy-probe
 ```
 
 ## Scholar alerts: IMAP setup (one-time on work)
@@ -109,7 +140,7 @@ Scholar alert intake polls iCloud directly via IMAP. Mail.app does not need to b
    ```
 3. Verify auth:
    ```bash
-   python3 ~/tools/paper_intake/mail_imap.py --test-auth
+   paper-intake mail_imap.py --test-auth
    ```
 
 The launchd polling job runs `worker.py --scan` (via `custom_poller.py --tick`) every 5 minutes — same cadence as RSS. Scholar alerts arriving in iCloud are pulled, classified, and the glean pipeline runs. Successful messages are moved to the iCloud Deleted Messages folder; failures stay in INBOX for re-attempt on the next tick.
@@ -122,16 +153,16 @@ The launchd job ticks every 5 minutes on `work` and handles both RSS and Scholar
 
 ### Manual catch-up of Scholar alerts
 ```bash
-python3 ~/tools/paper_intake/worker.py --scan
+paper-intake worker --scan
 ```
 Add `--dry-run` to preview.
 
 ### Add one paper directly by DOI / arXiv ID / URL
 
 ```bash
-python3 ~/tools/paper_intake/worker.py --add "10.1175/JCLI-D-25-0001.1"
-python3 ~/tools/paper_intake/worker.py --add "arXiv:2401.12345"
-python3 ~/tools/paper_intake/worker.py --add "https://doi.org/10.1038/s41586-023-06185-3"
+paper-intake add "10.1175/JCLI-D-25-0001.1"
+paper-intake add "arXiv:2401.12345"
+paper-intake add "https://doi.org/10.1038/s41586-023-06185-3"
 ```
 
 Goes through the same pipeline as the email-triggered flow: dedup, quick-add, field cleanup, PDF fetch, supersession check, bibmatch sync. There's also a Claude Code skill at `~/.claude/skills/add-paper/` so any session can invoke this when the user asks naturally ("add this paper to my library").
@@ -139,7 +170,7 @@ Goes through the same pipeline as the email-triggered flow: dedup, quick-add, fi
 ### Process a saved .eml (no Mail interaction, good for tests)
 
 ```bash
-python3 ~/tools/paper_intake/worker.py --eml fixtures/01.eml --dry-run
+paper-intake worker --eml fixtures/01.eml --dry-run
 ```
 
 ## What happens to each email

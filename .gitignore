@@ -18,7 +18,9 @@ fix_dupes.py
 # User-facing email content (sensitive — Scholar alert .eml fixtures
 # contain author tracking IDs and full email envelopes from the user's
 # inbox; keep them local to whoever is debugging)
-fixtures/
+fixtures/*
+!fixtures/archive/
+!fixtures/archive/**
 
 # macOS / Python noise
 .DS_Store

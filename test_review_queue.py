@@ -19,7 +19,7 @@ def _entry(title: str, doi: str) -> str:
         - **Verdict**: maybe (medium) — 2026-05-17 12:00 UTC
         - **Reasoning**: Worth a look.
 
-        To accept: `python3 ~/tools/paper_intake/worker.py --add "{doi}"`
+        To accept: `paper-intake add "{doi}"`
         """
     )
 

@@ -7,14 +7,21 @@ records and broken attachment metadata are visible too. Reconciled
 against glean on every digest run, so manually-attached PDFs drop off
 the list.
 
+Older papers (publication year ≤ current_year − 1) that miss the
+publisher fetch on work are routed to archive_pending so a home-side
+worker can try Sci-Hub / LibGen / Anna's Archive (campus blacklists
+those sources; home does not).
+
 Surfaced via:
   - a count + link in the daily digest email
   - an HTTP page rendered by pdf_backlog_server.py
+  - GET /api/archive-queue for the home archive worker
 """
 from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -38,6 +45,16 @@ AUTOMATED_FETCH_PENDING = 'automated_fetch_pending'
 AUTOMATED_FETCH_FAILED = 'automated_fetch_failed'
 MANUAL_RETRIEVAL_NEEDED = 'manual_retrieval_needed'
 ATTACHMENT_FILE_MISSING = 'attachment_file_missing'
+ARCHIVE_PENDING = 'archive_pending'
+ARCHIVE_FETCH_FAILED = 'archive_fetch_failed'
+
+# Archive retry cooldown after a full home-side attempt (seconds).
+ARCHIVE_RETRY_S = 6 * 60 * 60
+
+FORM_ARTICLE = 'article'
+FORM_BOOK = 'book'
+LANE_SCIHUB = 'scihub'
+LANE_LIBGEN = 'libgen'
 
 
 def _now() -> str:
@@ -62,10 +79,15 @@ def _save(data: dict) -> None:
 
 
 def add(doi: str, *, title: str = '', citekey: str = '',
-        tried: Optional[list] = None) -> None:
+        tried: Optional[list] = None,
+        route_archive: bool = True) -> None:
     """Insert or update a backlog entry. Merges `tried` labels on
     re-entry so repeated attempts accumulate history rather than
-    overwriting it."""
+    overwriting it.
+
+    When route_archive is True (default), age-eligible publisher misses
+    are immediately marked archive_pending for the home archive worker.
+    """
     if not doi and not citekey:
         return
     data = _load()
@@ -80,8 +102,19 @@ def add(doi: str, *, title: str = '', citekey: str = '',
     if 'added_at' not in entry:
         entry['added_at'] = _now()
     entry['last_attempt_at'] = _now()
+    _enrich_entry_metadata(entry)
     data[key] = entry
     _save(data)
+    if route_archive:
+        maybe_route_to_archive(
+            entry.get('doi') or '',
+            title=entry.get('title') or '',
+            citekey=entry.get('citekey') or '',
+            year=entry.get('year'),
+            form=entry.get('form'),
+            record_type=entry.get('record_type') or '',
+            isbn=entry.get('isbn') or '',
+        )
 
 
 def _entry_key(doi: str = '', citekey: str = '') -> str:
@@ -121,6 +154,11 @@ def _is_readable_library_file(path: str) -> bool:
 
 
 def _state_for_stored_entry(entry: dict) -> str:
+    archive_state = entry.get('archive_state') or ''
+    if archive_state == 'pending':
+        return ARCHIVE_PENDING
+    if archive_state == 'failed':
+        return ARCHIVE_FETCH_FAILED
     if entry.get('tried'):
         return AUTOMATED_FETCH_FAILED
     if entry.get('last_attempt_at'):
@@ -138,7 +176,17 @@ def _normalize_stored_entry(entry: dict) -> dict:
         normalized.get('added_at') or _now()
     )
     normalized.setdefault('last_attempt_at', None)
-    normalized.setdefault('state', _state_for_stored_entry(normalized))
+    normalized.setdefault('year', None)
+    normalized.setdefault('form', '')
+    normalized.setdefault('archive_lane', '')
+    normalized.setdefault('archive_state', '')
+    normalized.setdefault('archive_tried', [])
+    normalized.setdefault('archive_last_attempt_at', None)
+    normalized.setdefault('archive_last_error', '')
+    # Prefer explicit archive routing over raw tried-list heuristics.
+    if not normalized.get('year') or not normalized.get('form'):
+        _enrich_entry_metadata(normalized)
+    normalized['state'] = _state_for_stored_entry(normalized)
     normalized.setdefault('source', 'paper_intake')
     return normalized
 
@@ -147,7 +195,20 @@ def _missing_entries_from_index(tag: Optional[str] = None) -> dict[str, dict]:
     """Return indexed glean records with no readable attachment file."""
     if not GLEAN_INDEX.exists():
         return {}
+    # year/type/isbn may be absent on older indexes; fall back gracefully.
     q = (
+        'SELECT r.citekey, COALESCE(r.doi, \'\'), COALESCE(r.title, \'\'), '
+        'COALESCE(r.added_at, \'\'), a.path, r.year, '
+        'COALESCE(r.type, \'\'), COALESCE(r.isbn, \'\') '
+        'FROM records r '
+        'LEFT JOIN attachments a ON a.citekey = r.citekey '
+        'WHERE (? IS NULL OR EXISTS ('
+        '  SELECT 1 FROM tags t '
+        '  WHERE t.citekey = r.citekey AND lower(t.tag) = lower(?)'
+        ')) '
+        'ORDER BY r.added_at, r.citekey, a.path'
+    )
+    q_legacy = (
         'SELECT r.citekey, COALESCE(r.doi, \'\'), COALESCE(r.title, \'\'), '
         'COALESCE(r.added_at, \'\'), a.path '
         'FROM records r '
@@ -161,13 +222,26 @@ def _missing_entries_from_index(tag: Optional[str] = None) -> dict[str, dict]:
     grouped: dict[str, dict] = {}
     try:
         with sqlite3.connect(f'file:{GLEAN_INDEX}?mode=ro', uri=True) as c:
-            rows = c.execute(q, (tag, tag))
-            for citekey, doi, title, added_at, path in rows:
+            try:
+                rows = list(c.execute(q, (tag, tag)))
+                has_meta = True
+            except sqlite3.Error:
+                rows = list(c.execute(q_legacy, (tag, tag)))
+                has_meta = False
+            for row in rows:
+                if has_meta:
+                    citekey, doi, title, added_at, path, year, rtype, isbn = row
+                else:
+                    citekey, doi, title, added_at, path = row
+                    year, rtype, isbn = None, '', ''
                 item = grouped.setdefault(citekey, {
                     'citekey': citekey or '',
                     'doi': doi or '',
                     'title': title or '',
                     'added_at': added_at or '',
+                    'year': year,
+                    'record_type': rtype or '',
+                    'isbn': isbn or '',
                     'paths': [],
                 })
                 if path:
@@ -188,9 +262,13 @@ def _missing_entries_from_index(tag: Optional[str] = None) -> dict[str, dict]:
             'tried': [],
             'added_at': _normalize_timestamp(item['added_at']),
             'last_attempt_at': None,
+            'year': item.get('year'),
+            'record_type': item.get('record_type') or '',
+            'isbn': item.get('isbn') or '',
             'state': state,
             'source': 'glean',
         }
+        _enrich_entry_metadata(entry)
         if paths:
             entry['missing_attachment_paths'] = paths
         key = _entry_key(item['doi'], item['citekey'])
@@ -202,12 +280,17 @@ def _missing_entries_from_index(tag: Optional[str] = None) -> dict[str, dict]:
 def _merge_stored_entry(indexed: dict, stored: dict) -> dict:
     merged = dict(indexed)
     stored = _normalize_stored_entry(stored)
-    for field in ('doi', 'title', 'citekey'):
+    for field in ('doi', 'title', 'citekey', 'year', 'form', 'archive_lane',
+                  'record_type', 'isbn'):
         if not merged.get(field) and stored.get(field):
             merged[field] = stored[field]
     merged['tried'] = stored.get('tried') or []
     merged['added_at'] = stored.get('added_at') or merged.get('added_at')
     merged['last_attempt_at'] = stored.get('last_attempt_at')
+    for field in ('archive_state', 'archive_tried', 'archive_last_attempt_at',
+                  'archive_last_error'):
+        if stored.get(field) not in (None, '', []):
+            merged[field] = stored[field]
     merged['state'] = _state_for_stored_entry(stored)
     merged['source'] = 'paper_intake'
     return merged
@@ -368,3 +451,397 @@ def reconcile() -> int:
     if removed:
         _save(data)
     return removed
+
+
+# ---------- archive routing (home Sci-Hub / LibGen / Anna's Archive) ----------
+
+
+def _citekey_year(citekey: str) -> Optional[int]:
+    """Extract a 4-digit publication year from AuthorYYYYTitle citekeys."""
+    if not citekey:
+        return None
+    m = re.search(r'(?:^|[^0-9])((?:19|20)\d{2})(?:[^0-9]|$)', citekey)
+    if not m:
+        return None
+    year = int(m.group(1))
+    if 1800 <= year <= datetime.now(timezone.utc).year + 1:
+        return year
+    return None
+
+
+def lookup_record_meta(doi: str = '', citekey: str = '') -> dict:
+    """Return {year, type, isbn, title, citekey, doi} from the glean index."""
+    out = {
+        'year': None,
+        'type': '',
+        'isbn': '',
+        'title': '',
+        'citekey': citekey or '',
+        'doi': doi or '',
+    }
+    if not GLEAN_INDEX.exists():
+        return out
+    try:
+        with sqlite3.connect(f'file:{GLEAN_INDEX}?mode=ro', uri=True) as c:
+            row = None
+            if doi:
+                try:
+                    row = c.execute(
+                        'SELECT citekey, doi, title, year, type, isbn '
+                        'FROM records WHERE lower(doi) = lower(?)',
+                        (doi,),
+                    ).fetchone()
+                except sqlite3.Error:
+                    row = c.execute(
+                        'SELECT citekey, doi, title '
+                        'FROM records WHERE lower(doi) = lower(?)',
+                        (doi,),
+                    ).fetchone()
+                    if row:
+                        row = (row[0], row[1], row[2], None, '', '')
+            if row is None and citekey:
+                try:
+                    row = c.execute(
+                        'SELECT citekey, doi, title, year, type, isbn '
+                        'FROM records WHERE lower(citekey) = lower(?)',
+                        (citekey,),
+                    ).fetchone()
+                except sqlite3.Error:
+                    row = c.execute(
+                        'SELECT citekey, doi, title '
+                        'FROM records WHERE lower(citekey) = lower(?)',
+                        (citekey,),
+                    ).fetchone()
+                    if row:
+                        row = (row[0], row[1], row[2], None, '', '')
+            if row:
+                out['citekey'] = row[0] or citekey or ''
+                out['doi'] = row[1] or doi or ''
+                out['title'] = row[2] or ''
+                out['year'] = row[3]
+                out['type'] = row[4] or ''
+                out['isbn'] = row[5] or ''
+    except sqlite3.Error:
+        pass
+    return out
+
+
+def resolve_year(
+    *,
+    year: Optional[int] = None,
+    citekey: str = '',
+    doi: str = '',
+) -> Optional[int]:
+    """Best-effort publication year for archive age gating."""
+    if year is not None:
+        try:
+            y = int(year)
+            if 1800 <= y <= datetime.now(timezone.utc).year + 1:
+                return y
+        except (TypeError, ValueError):
+            pass
+    meta = lookup_record_meta(doi=doi, citekey=citekey)
+    if meta.get('year') is not None:
+        try:
+            return int(meta['year'])
+        except (TypeError, ValueError):
+            pass
+    return _citekey_year(citekey or meta.get('citekey') or '')
+
+
+def is_archive_age_eligible(year: Optional[int]) -> bool:
+    """True when publication year is known and ≤ current_year − 1."""
+    if year is None:
+        return False
+    try:
+        y = int(year)
+    except (TypeError, ValueError):
+        return False
+    return y <= datetime.now(timezone.utc).year - 1
+
+
+def classify_form(
+    *,
+    doi: str = '',
+    record_type: str = '',
+    isbn: str = '',
+    title: str = '',
+) -> str:
+    """Return FORM_BOOK or FORM_ARTICLE for archive lane selection."""
+    rtype = (record_type or '').lower().strip()
+    if rtype in ('book', 'chapter', 'incollection', 'inbook', 'phdthesis',
+                 'mastersthesis', 'proceedings'):
+        return FORM_BOOK
+    if isbn:
+        return FORM_BOOK
+    d = (doi or '').lower()
+    # Book / chapter DOI patterns (Springer monographs, Cambridge books, …).
+    book_patterns = (
+        r'^10\.1007/978-',
+        r'^10\.1007/1-',
+        r'^10\.1007/\d+-\d+-\d+-\d+-\d+$',  # SpringerLink book ISBN-style
+        r'cbo978',
+        r'bf978',
+        r'/b978-',
+        r'^10\.1016/b978-',
+        r'^10\.1016/s\d{4}-\d{4}\(\d{2}\)',  # sometimes book series; keep article default
+        r'^10\.1017/cbo',
+        r'^10\.1017/978',
+        r'^10\.1201/978',
+        r'^10\.4324/978',
+        r'^10\.4135/978',
+    )
+    for pat in book_patterns:
+        if re.search(pat, d):
+            # Exclude the loose Elsevier series pattern from forcing book.
+            if pat.startswith(r'^10\.1016/s'):
+                continue
+            return FORM_BOOK
+    # Springer chapter DOIs often look like 10.1007/978-..._N (underscore chapter).
+    if re.match(r'^10\.1007/.+_\d+$', d) and '978' in d:
+        return FORM_BOOK
+    _ = title  # reserved for future title heuristics
+    return FORM_ARTICLE
+
+
+def archive_lane_for_form(form: str) -> str:
+    return LANE_LIBGEN if form == FORM_BOOK else LANE_SCIHUB
+
+
+def _enrich_entry_metadata(entry: dict) -> None:
+    """Fill year / form / archive_lane on an entry in place when missing."""
+    doi = entry.get('doi') or ''
+    citekey = entry.get('citekey') or ''
+    meta = lookup_record_meta(doi=doi, citekey=citekey)
+    if not entry.get('title') and meta.get('title'):
+        entry['title'] = meta['title']
+    if not entry.get('citekey') and meta.get('citekey'):
+        entry['citekey'] = meta['citekey']
+    if not entry.get('doi') and meta.get('doi'):
+        entry['doi'] = meta['doi']
+    if not entry.get('record_type') and meta.get('type'):
+        entry['record_type'] = meta['type']
+    if not entry.get('isbn') and meta.get('isbn'):
+        entry['isbn'] = meta['isbn']
+    year = entry.get('year')
+    if year is None:
+        year = resolve_year(
+            year=meta.get('year'),
+            citekey=entry.get('citekey') or '',
+            doi=entry.get('doi') or '',
+        )
+        if year is not None:
+            entry['year'] = year
+    form = entry.get('form') or ''
+    if not form:
+        form = classify_form(
+            doi=entry.get('doi') or '',
+            record_type=entry.get('record_type') or meta.get('type') or '',
+            isbn=entry.get('isbn') or meta.get('isbn') or '',
+            title=entry.get('title') or '',
+        )
+        entry['form'] = form
+    if not entry.get('archive_lane'):
+        entry['archive_lane'] = archive_lane_for_form(form)
+
+
+def is_archive_routed(entry: dict) -> bool:
+    """True when work publisher backfill must skip this entry."""
+    return bool(entry.get('archive_state'))
+
+
+def mark_archive_pending(
+    doi: str = '',
+    *,
+    citekey: str = '',
+    title: str = '',
+    year: Optional[int] = None,
+    form: str = '',
+    record_type: str = '',
+    isbn: str = '',
+) -> bool:
+    """Mark an existing (or new) entry as archive_pending. Returns True if set."""
+    if not doi and not citekey:
+        return False
+    data = _load()
+    key = _entry_key(doi, citekey)
+    if not key:
+        return False
+    entry = data.get(key, {})
+    entry['doi'] = doi or entry.get('doi', '')
+    entry['citekey'] = citekey or entry.get('citekey', '')
+    entry['title'] = title or entry.get('title', '')
+    if year is not None:
+        entry['year'] = year
+    if record_type:
+        entry['record_type'] = record_type
+    if isbn:
+        entry['isbn'] = isbn
+    if form:
+        entry['form'] = form
+    if 'added_at' not in entry:
+        entry['added_at'] = _now()
+    entry.setdefault('tried', entry.get('tried') or [])
+    _enrich_entry_metadata(entry)
+    if not is_archive_age_eligible(entry.get('year')):
+        return False
+    entry['archive_state'] = 'pending'
+    entry['archive_lane'] = archive_lane_for_form(
+        entry.get('form') or FORM_ARTICLE
+    )
+    entry.setdefault('archive_tried', entry.get('archive_tried') or [])
+    data[key] = entry
+    _save(data)
+    return True
+
+
+def maybe_route_to_archive(
+    doi: str = '',
+    *,
+    title: str = '',
+    citekey: str = '',
+    tried: Optional[list] = None,
+    year: Optional[int] = None,
+    form: str = '',
+    record_type: str = '',
+    isbn: str = '',
+) -> str:
+    """After a publisher miss, optionally hand off to the home archive queue.
+
+    Returns 'archive_pending' when routed, else 'publisher_failed'.
+    Does not clear existing archive_state=failed (home reports that).
+    """
+    _ = tried  # history already merged by add() when called from there
+    resolved_year = resolve_year(year=year, citekey=citekey, doi=doi)
+    if not is_archive_age_eligible(resolved_year):
+        return 'publisher_failed'
+    # Don't re-open a failed archive entry into pending just because
+    # work re-queued publisher tried labels; home owns retries via cooldown.
+    data = _load()
+    key = _entry_key(doi, citekey)
+    existing = data.get(key) if key else None
+    if existing and existing.get('archive_state') == 'failed':
+        return ARCHIVE_FETCH_FAILED
+    if existing and existing.get('archive_state') == 'pending':
+        return ARCHIVE_PENDING
+    ok = mark_archive_pending(
+        doi,
+        citekey=citekey,
+        title=title,
+        year=resolved_year,
+        form=form,
+        record_type=record_type,
+        isbn=isbn,
+    )
+    return ARCHIVE_PENDING if ok else 'publisher_failed'
+
+
+def record_archive_attempt(
+    doi: str = '',
+    *,
+    citekey: str = '',
+    ok: bool = False,
+    tried_labels: Optional[list] = None,
+    error: str = '',
+) -> bool:
+    """Update archive_* fields after a home worker attempt.
+
+    On ok=True the attach path usually already remove()d the entry; this
+    is a no-op if the key is gone. On failure, sets archive_state=failed
+    and records labels + timestamp for the cooldown.
+    """
+    if not doi and not citekey:
+        return False
+    data = _load()
+    key = _entry_key(doi, citekey)
+    if not key or key not in data:
+        # Success path often already removed the entry.
+        return ok
+    entry = data[key]
+    labels = list(tried_labels or [])
+    prior = entry.get('archive_tried') or []
+    entry['archive_tried'] = sorted(set(prior) | set(labels))
+    entry['archive_last_attempt_at'] = _now()
+    entry['archive_last_error'] = (error or '') if not ok else ''
+    if ok:
+        # Attach should have removed us; if not, leave pending so reconcile
+        # can drop once the PDF is readable.
+        entry['archive_state'] = 'pending'
+    else:
+        entry['archive_state'] = 'failed'
+    data[key] = entry
+    _save(data)
+    return True
+
+
+def _archive_due(entry: dict, *, now: Optional[float] = None) -> bool:
+    state = entry.get('archive_state') or ''
+    if state == 'pending':
+        # Fresh handoffs are immediately due for the home worker.
+        return True
+    if state == 'failed':
+        last = entry.get('archive_last_attempt_at') or ''
+        if not last:
+            return True
+        try:
+            ts = datetime.fromisoformat(last.replace('Z', '+00:00')).timestamp()
+        except Exception:
+            return True
+        tnow = now if now is not None else datetime.now(timezone.utc).timestamp()
+        return (tnow - ts) >= ARCHIVE_RETRY_S
+    return False
+
+
+def list_archive_queue(*, now: Optional[float] = None) -> list[dict]:
+    """Entries the home archive worker should attempt (due + age-eligible)."""
+    out: list[dict] = []
+    for entry in _load().values():
+        if not entry.get('archive_state'):
+            continue
+        _enrich_entry_metadata(entry)
+        if not is_archive_age_eligible(entry.get('year')):
+            continue
+        if not _archive_due(entry, now=now):
+            continue
+        out.append(_normalize_stored_entry(entry))
+    # Prefer journal articles (Sci-Hub DOI path is usually faster/cleaner)
+    # before books/chapters, then least-recently archive-attempted.
+    return sorted(
+        out,
+        key=lambda e: (
+            0 if (e.get('form') or FORM_ARTICLE) == FORM_ARTICLE else 1,
+            e.get('archive_last_attempt_at') or '',
+            e.get('added_at') or '',
+            e.get('citekey') or '',
+        ),
+    )
+
+
+def migrate_age_eligible_to_archive() -> int:
+    """One-shot: mark stored publisher-failed entries archive_pending.
+
+    Used after deploy so the existing backlog drains via home without
+    waiting for another work publisher miss. Returns number newly routed.
+    """
+    data = _load()
+    routed = 0
+    for key, entry in list(data.items()):
+        if entry.get('archive_state'):
+            continue
+        _enrich_entry_metadata(entry)
+        if not is_archive_age_eligible(entry.get('year')):
+            data[key] = entry
+            continue
+        entry['archive_state'] = 'pending'
+        entry['archive_lane'] = archive_lane_for_form(
+            entry.get('form') or FORM_ARTICLE
+        )
+        entry.setdefault('archive_tried', [])
+        data[key] = entry
+        routed += 1
+    if routed:
+        _save(data)
+    else:
+        # Still persist enriched year/form for visibility.
+        _save(data)
+    return routed

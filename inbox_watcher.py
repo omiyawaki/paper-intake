@@ -19,6 +19,7 @@ deletion back to mb.
 """
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -28,13 +29,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 import pdf_backlog
+from glean_backend import GLEAN_RUNNER, glean_subprocess_env
 
 INTAKE_DIR = Path.home() / 'Documents' / 'glean' / 'intake'
 UNMATCHED_DIR = INTAKE_DIR / 'unmatched'
 LOG_PATH = Path.home() / 'Library' / 'Logs' / 'paper-intake-inbox-watch.log'
 
 PDFTOTEXT = '/opt/homebrew/bin/pdftotext'
-GLEAN_PYTHON = str(Path.home() / 'tools' / 'glean' / '.venv' / 'bin' / 'python')
 MDLS = '/usr/bin/mdls'
 
 DOI_REGEX = re.compile(r'\b10\.\d{4,9}/[-._;()/:A-Z0-9]+', re.IGNORECASE)
@@ -169,9 +170,10 @@ def glean_attach(citekey: str, path: Path) -> tuple[bool, str]:
 
     try:
         r = subprocess.run(
-            [GLEAN_PYTHON, '-m', 'glean.cli', 'attach',
-             '--move', citekey, str(staging)],
+            [GLEAN_RUNNER, 'glean-cli', 'attach', '--move', citekey,
+             str(staging)],
             capture_output=True, text=True, timeout=120,
+            env=glean_subprocess_env(),
         )
     except Exception as e:
         if staging.exists():
@@ -291,14 +293,21 @@ def main() -> int:
     # explicitly off-limits — anything in them is either user-managed
     # or already triaged.
     try:
-        pdfs = sorted(p for p in INTAKE_DIR.glob('*.pdf') if p.is_file())
+        # Path.glob() can turn a macOS TCC denial into an empty iterator.
+        # os.listdir() preserves PermissionError so the launchd failure is
+        # observable instead of masquerading as an empty inbox.
+        pdfs = sorted(
+            INTAKE_DIR / name
+            for name in os.listdir(INTAKE_DIR)
+            if name.lower().endswith('.pdf') and (INTAKE_DIR / name).is_file()
+        )
     except PermissionError as e:
-        # macOS TCC protects ~/Documents/. LaunchAgents need Full Disk
-        # Access on /usr/bin/python3; otherwise directory reads fail
-        # with "Operation not permitted" and the watcher silently sees
-        # an empty inbox. Surface this loudly so the cause is obvious.
+        # macOS TCC protects ~/Documents/. LaunchAgents use the signed
+        # ToolsPythonRunner app as their stable privacy identity; without its
+        # Full Disk Access grant, directory reads fail with "Operation not
+        # permitted". Surface this loudly so the cause is obvious.
         log(f'TCC_BLOCKED reading {INTAKE_DIR}: {e}. '
-            f'Grant Full Disk Access to /usr/bin/python3 in '
+            f'Grant Full Disk Access to ToolsPythonRunner.app in '
             f'System Settings > Privacy & Security.')
         return 1
     if not pdfs:

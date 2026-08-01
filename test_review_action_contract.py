@@ -33,7 +33,7 @@ def test_review_skip_reports_removed_terminal_status():
 - **Verdict**: maybe (medium) - 2026-05-17 12:00 UTC
 - **Reasoning**: Worth a look.
 
-To accept: `python3 ~/tools/paper_intake/worker.py --add "10.1/REMOVE"`
+To accept: `paper-intake add "10.1/REMOVE"`
 """
         )
         try:

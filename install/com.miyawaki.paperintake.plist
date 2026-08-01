@@ -6,7 +6,7 @@
     <key>Label</key>
     <string>com.miyawaki.paperintake</string>
 
-    <!-- Backend-only poller, installed on work. Runs custom_poller.py --tick
+    <!-- Backend-only poller, installed on work. Runs custom_poller.py in tick mode
          on a frequent cadence. The tick polls
          only feeds whose next_poll_at is in the past, so per-feed cadence
          is honored regardless of how often the tick fires.
@@ -17,11 +17,8 @@
 
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/bin/python3</string>
-        <string>/Users/miyawaki/tools/paper_intake/custom_poller.py</string>
-        <string>--tick</string>
-        <string>--max-feeds</string>
-        <string>2</string>
+        <string>/Users/miyawaki/Applications/ToolsPythonRunner.app/Contents/MacOS/ToolsPythonRunner</string>
+        <string>paper-poller</string>
     </array>
 
     <key>RunAtLoad</key>

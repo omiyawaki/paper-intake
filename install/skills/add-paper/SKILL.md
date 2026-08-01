@@ -8,7 +8,7 @@ description: Add an academic paper to Osamu's `glean` library by DOI, arXiv ID, 
 The user has a workflow at `~/tools/paper_intake/` that handles adding papers end-to-end. To add by identifier, invoke:
 
 ```bash
-/usr/bin/python3 ~/tools/paper_intake/worker.py --add "<IDENTIFIER>"
+paper-intake add "<IDENTIFIER>"
 ```
 
 Accepted identifiers (the worker normalizes them to a DOI):

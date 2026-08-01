@@ -1243,7 +1243,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     )
                 except PermissionError as e:
                     tcc_err = (
-                        f'{e} — grant Full Disk Access to /usr/bin/python3 '
+                        f'{e} — grant Full Disk Access to ToolsPythonRunner.app '
                         f'in System Settings > Privacy & Security'
                     )
             self._json(200, {

@@ -11,7 +11,7 @@ routing.route_maybe. Each entry looks like:
     - **Verdict**: maybe (<confidence>) — <timestamp>
     - **Reasoning**: <reason>
 
-    To accept: `python3 ~/tools/paper_intake/worker.py --add "<doi>"`
+    To accept: `paper-intake add "<doi>"`
 
 This module exposes:
   - parse() -> list[dict] for the backlog server's /api/review-queue

@@ -3,7 +3,8 @@
 drag-and-drop uploads to attach PDFs.
 
 Runs as a KeepAlive LaunchAgent on work. Binds 0.0.0.0:8765 so the email
-link works from any host reachable over Tailscale.
+link works from any host reachable over Tailscale. Also exposes
+/api/archive-queue for the home archive worker (Sci-Hub/LibGen/AA).
 
 Routes:
   GET  /             — rendered HTML list + drop zones
@@ -44,6 +45,7 @@ import pdf_backlog
 import review_queue
 import decisions as decisions_log
 import author_proposals
+from glean_backend import GLEAN_RUNNER, glean_subprocess_env
 
 WORKER_PY = str(Path(__file__).parent / 'worker.py')
 REVIEW_ADD_WORKER_TIMEOUT_S = 600
@@ -77,7 +79,6 @@ UPLOAD_DIR.mkdir(exist_ok=True)
 
 PDFTOTEXT = '/opt/homebrew/bin/pdftotext'
 PDFINFO = '/opt/homebrew/bin/pdfinfo'
-GLEAN_PYTHON = str(Path.home() / 'tools' / 'glean' / '.venv' / 'bin' / 'python')
 
 DOI_REGEX = re.compile(r'\b10\.\d{4,9}/[-._;()/:A-Z0-9]+', re.IGNORECASE)
 
@@ -701,9 +702,10 @@ def _glean_attach(citekey: str, pdf_path: Path) -> tuple[bool, str]:
     deleted after a successful copy. Returns (ok, detail)."""
     try:
         r = subprocess.run(
-            [GLEAN_PYTHON, '-m', 'glean.cli', 'attach',
-             '--move', citekey, str(pdf_path)],
+            [GLEAN_RUNNER, 'glean-cli', 'attach', '--move', citekey,
+             str(pdf_path)],
             capture_output=True, text=True, timeout=60,
+            env=glean_subprocess_env(),
         )
     except Exception as e:
         return False, f'subprocess error: {e}'
@@ -852,7 +854,26 @@ def _parse_backfill_iso(ts: str) -> float:
 
 
 def _backfill_entry_due(entry: dict, *, now: float) -> bool:
+    # Archive-routed entries are owned by the home worker (Sci-Hub /
+    # LibGen / Anna's Archive). work must not keep launching Chromium
+    # against paywalled Nature/Elsevier classics that already failed once.
+    if pdf_backlog.is_archive_routed(entry):
+        return False
     if set(entry.get('tried') or []) == {'no-candidates'}:
+        # Still hand age-eligible no-candidate entries to archive once.
+        year = entry.get('year')
+        if year is None:
+            year = pdf_backlog.resolve_year(
+                citekey=entry.get('citekey') or '',
+                doi=entry.get('doi') or '',
+            )
+        if pdf_backlog.is_archive_age_eligible(year):
+            pdf_backlog.maybe_route_to_archive(
+                entry.get('doi') or '',
+                title=entry.get('title') or '',
+                citekey=entry.get('citekey') or '',
+                year=year,
+            )
         return False
     last_at = _parse_backfill_iso(entry.get('last_attempt_at') or '')
     return not last_at or (now - last_at) >= BACKFILL_RETRY_S
@@ -1008,10 +1029,10 @@ def _start_backfill_worker() -> None:
         citekey = entry.get('citekey') or ''
         try:
             r = subprocess.run(
-                [GLEAN_PYTHON, '-m', 'glean.cli', 'backfill-pdfs',
-                 '--citekey', citekey],
+                [GLEAN_RUNNER, 'glean-cli', 'backfill-pdfs', '--citekey',
+                 citekey],
                 capture_output=True, text=True,
-                env=_bounded_pdf_subprocess_env(),
+                env=glean_subprocess_env(_bounded_pdf_subprocess_env()),
                 timeout=BACKFILL_PER_RUN_TIMEOUT_S,
             )
         except Exception as e:
@@ -1258,6 +1279,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 'scope': 'tag' if tag and include_index_missing else scope,
                 'tag': tag or '',
             })
+        elif path == '/api/archive-queue':
+            # Home-side archive worker polls this over Tailscale. Entries
+            # are age-eligible publisher misses routed to Sci-Hub / LibGen
+            # / Anna's Archive (campus blacklists those sources).
+            try:
+                entries = pdf_backlog.list_archive_queue()
+            except Exception as e:
+                return self._json(500, {'error': f'archive queue failed: {e}'})
+            slim = []
+            for e in entries:
+                slim.append({
+                    'doi': e.get('doi') or '',
+                    'citekey': e.get('citekey') or '',
+                    'title': e.get('title') or '',
+                    'year': e.get('year'),
+                    'form': e.get('form') or '',
+                    'archive_lane': e.get('archive_lane') or '',
+                    'archive_state': e.get('archive_state') or '',
+                    'archive_tried': e.get('archive_tried') or [],
+                    'tried': e.get('tried') or [],
+                })
+            self._json(200, {'count': len(slim), 'entries': slim})
         elif path == '/api/author-proposals':
             try:
                 items = author_proposals.pending()
@@ -1413,7 +1456,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return body
         try:
             r = subprocess.run(
-                ['/usr/bin/python3', WORKER_PY, '--add', doi],
+                [GLEAN_RUNNER, 'paper-add', doi],
                 capture_output=True, text=True,
                 env=_bounded_pdf_subprocess_env(),
                 timeout=REVIEW_ADD_WORKER_TIMEOUT_S,
@@ -1511,6 +1554,62 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._json(500, {'ok': False, 'error': str(e)})
             return self._json(200, {'ok': True, 'author': author,
                                     'newly_dismissed': ok})
+        if self.path == '/api/archive-attempt':
+            # Home archive worker reports a try. JSON body preferred;
+            # form-encoded also accepted for simple curl debugging.
+            ctype = (self.headers.get('Content-Type') or '').lower()
+            length = int(self.headers.get('Content-Length') or 0)
+            raw = self.rfile.read(length) if length else b''
+            payload: dict = {}
+            if 'application/json' in ctype:
+                try:
+                    payload = json.loads(raw.decode('utf-8') or '{}')
+                except json.JSONDecodeError:
+                    return self._json(400, {'ok': False, 'error': 'bad_json'})
+            else:
+                from urllib.parse import parse_qs as _qs
+                form = {
+                    k: (v[0] if v else '')
+                    for k, v in _qs(raw.decode('utf-8', errors='replace')).items()
+                }
+                payload = form
+                if isinstance(payload.get('tried_labels'), str):
+                    try:
+                        payload['tried_labels'] = json.loads(payload['tried_labels'])
+                    except json.JSONDecodeError:
+                        payload['tried_labels'] = [
+                            x for x in payload['tried_labels'].split(',') if x
+                        ]
+                if 'ok' in payload:
+                    payload['ok'] = str(payload['ok']).lower() in (
+                        '1', 'true', 'yes', 'ok',
+                    )
+            doi = (payload.get('doi') or '').strip()
+            citekey = (payload.get('citekey') or '').strip()
+            if not doi and not citekey:
+                return self._json(400, {'ok': False, 'error': 'missing doi/citekey'})
+            tried_labels = payload.get('tried_labels') or []
+            if not isinstance(tried_labels, list):
+                tried_labels = [str(tried_labels)]
+            ok = bool(payload.get('ok'))
+            error = (payload.get('error') or '').strip()
+            pdf_backlog.record_archive_attempt(
+                doi,
+                citekey=citekey,
+                ok=ok,
+                tried_labels=tried_labels,
+                error=error,
+            )
+            self._log_event(
+                f'archive-attempt doi={doi!r} citekey={citekey!r} '
+                f'ok={ok} error={error!r} tried={tried_labels!r}'
+            )
+            return self._json(200, {
+                'ok': True,
+                'doi': doi,
+                'citekey': citekey,
+                'archive_ok': ok,
+            })
         from urllib.parse import urlparse as _urlparse, parse_qs as _qs
         parsed = _urlparse(self.path)
         if parsed.path != '/attach':
@@ -1675,6 +1774,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 ' / ',
                 'index.html',
                 '/api/backlog',
+                '/api/archive-queue',
                 '/api/review-queue',
                 '/api/author-proposals',
                 '/events',

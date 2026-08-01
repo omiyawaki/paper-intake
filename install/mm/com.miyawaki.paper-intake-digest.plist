@@ -13,8 +13,8 @@
 
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/bin/python3</string>
-        <string>/Users/miyawaki/tools/paper_intake/digest.py</string>
+        <string>/Users/miyawaki/Applications/ToolsPythonRunner.app/Contents/MacOS/ToolsPythonRunner</string>
+        <string>paper-digest</string>
     </array>
 
     <key>StartCalendarInterval</key>

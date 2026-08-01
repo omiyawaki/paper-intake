@@ -1,0 +1,21 @@
+{
+  "publicGroupList": [
+    {
+      "id": 6,
+      "name": "Anna's Archive",
+      "monitorList": [
+        {"id": 52, "name": "Anna's Archive GL", "type": "keyword", "url": "https://annas-archive.gl/"},
+        {"id": 53, "name": "Anna's Archive VG", "type": "keyword", "url": "https://annas-archive.vg/"}
+      ]
+    },
+    {
+      "id": 4,
+      "name": "Library Genesis+ (beware of popups)",
+      "monitorList": [
+        {"id": 40, "name": "Libgen+ BZ", "type": "keyword", "url": "https://libgen.bz/"},
+        {"id": 39, "name": "Libgen+ LA", "type": "keyword", "url": "https://libgen.la/"},
+        {"id": 41, "name": "Libgen+ DOWN", "type": "keyword", "url": "https://libgen.example-down/"}
+      ]
+    }
+  ]
+}

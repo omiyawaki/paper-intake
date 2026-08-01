@@ -4,7 +4,7 @@ These tests talk to the real glean CLI via subprocess, but against a
 throwaway library+index pair at tmp paths, not the user's ~/Documents/glean.
 Run with:  python -m pytest test_glean_backend.py -q
 
-Requires pytest (available in glean's venv at ~/tools/glean/.venv/bin/pytest).
+Requires pytest from the shared Pixi tools environment.
 """
 
 from __future__ import annotations
@@ -21,6 +21,49 @@ import glean_backend as gb
 
 GLEAN_REPO = Path.home() / "tools" / "glean"
 FIXTURES = GLEAN_REPO / "tests" / "fixtures" / "library"
+
+
+def test_default_glean_python_prefers_shared_pixi(tmp_path, monkeypatch):
+    pixi_python = (
+        tmp_path / "tools" / "bringup" / "python-env" / ".pixi" /
+        "envs" / "tools" / "bin" / "python"
+    )
+    pixi_python.parent.mkdir(parents=True)
+    pixi_python.touch()
+    pixi_python.chmod(0o755)
+    monkeypatch.setattr(gb.Path, "home", lambda: tmp_path)
+
+    assert gb._default_glean_python() == str(pixi_python)
+
+
+def test_default_glean_python_fails_loudly_without_shared_pixi(tmp_path, monkeypatch):
+    monkeypatch.setattr(gb.Path, "home", lambda: tmp_path)
+
+    with pytest.raises(RuntimeError, match="shared Pixi tools interpreter"):
+        gb._default_glean_python()
+
+
+def test_default_glean_runner_requires_signed_app_executable(tmp_path, monkeypatch):
+    runner = (
+        tmp_path / "Applications" / "ToolsPythonRunner.app" /
+        "Contents" / "MacOS" / "ToolsPythonRunner"
+    )
+    runner.parent.mkdir(parents=True)
+    runner.touch()
+    runner.chmod(0o755)
+    monkeypatch.setattr(gb.Path, "home", lambda: tmp_path)
+
+    assert gb._default_glean_runner() == str(runner)
+
+
+def test_glean_cli_uses_signed_runner_bridge():
+    assert gb._CLI == [gb.GLEAN_RUNNER, "glean-cli"]
+
+
+def test_glean_subprocess_env_does_not_graft_site_packages():
+    env = gb.glean_subprocess_env({"PYTHONPATH": "/existing"})
+
+    assert env == {"PYTHONPATH": "/existing"}
 
 
 @pytest.fixture
@@ -174,6 +217,24 @@ def test_quick_add_bounds_pdf_fetch(monkeypatch):
     # candidate can't get the subprocess killed after the record is saved.
     assert env["PAPER_INTAKE_PDF_TIMEOUT_MS"] == "20000"
     assert env["PAPER_INTAKE_PDF_LANDING_WAIT_MS"] == "1000"
+
+
+def test_quick_add_surfaces_cli_failure(monkeypatch):
+    monkeypatch.setattr(
+        gb, "_run",
+        lambda *args, **kwargs: (
+            1, "", "ModuleNotFoundError: No module named 'glean'"),
+    )
+
+    with pytest.raises(RuntimeError, match="ModuleNotFoundError"):
+        gb.glean_quick_add("10.1234/x")
+
+
+def test_quick_add_rejects_empty_success_output(monkeypatch):
+    monkeypatch.setattr(gb, "_run", lambda *args, **kwargs: (0, "", ""))
+
+    with pytest.raises(RuntimeError, match="without returning a citekey"):
+        gb.glean_quick_add("10.1234/x")
 
 
 def test_add_env_bounds_pdf_fetch(monkeypatch):

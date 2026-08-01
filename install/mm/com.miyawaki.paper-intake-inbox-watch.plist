@@ -13,8 +13,8 @@
 
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/bin/python3</string>
-        <string>/Users/miyawaki/tools/paper_intake/inbox_watcher.py</string>
+        <string>/Users/miyawaki/Applications/ToolsPythonRunner.app/Contents/MacOS/ToolsPythonRunner</string>
+        <string>paper-inbox</string>
     </array>
 
     <key>WatchPaths</key>

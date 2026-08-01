@@ -11,8 +11,8 @@
 
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/bin/python3</string>
-        <string>/Users/miyawaki/tools/paper_intake/pdf_backlog_server.py</string>
+        <string>/Users/miyawaki/Applications/ToolsPythonRunner.app/Contents/MacOS/ToolsPythonRunner</string>
+        <string>paper-backlog</string>
     </array>
 
     <key>RunAtLoad</key>
