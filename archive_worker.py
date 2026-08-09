@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Home-side worker: drain work's archive PDF queue via Sci-Hub/LibGen/AA.
+"""Home-side worker: drain the local archive PDF queue via Sci-Hub/LibGen/AA.
 
 Campus blacklists shadow-library hosts; this process must run on home
-(personal network). It polls work over Tailscale, fetches one entry per
-tick, POSTs the PDF to work's /attach, and reports attempts.
+(personal network). It polls the home backend, fetches one entry per tick,
+POSTs the PDF to the local /attach endpoint, and reports attempts.
 
 Usage:
   paper-intake archive_worker.py              # long-running loop
@@ -27,9 +27,9 @@ sys.path.insert(0, str(Path(__file__).parent))
 import archive_fetch
 import archive_mirrors
 
-WORK_BASE = os.environ.get(
-    "PAPER_INTAKE_WORK_BASE",
-    "http://work.tail5169ee.ts.net:8765",
+BACKEND_BASE = os.environ.get(
+    "PAPER_INTAKE_BACKEND_BASE",
+    "http://127.0.0.1:8765",
 ).rstrip("/")
 
 TICK_S = int(os.environ.get("PAPER_INTAKE_ARCHIVE_TICK_S", "60"))
@@ -78,7 +78,7 @@ def _http_json(method: str, url: str, payload: Optional[dict] = None,
 
 
 def fetch_queue() -> list[dict]:
-    url = f"{WORK_BASE}/api/archive-queue"
+    url = f"{BACKEND_BASE}/api/archive-queue"
     data = _http_json("GET", url, timeout=30)
     return list(data.get("entries") or [])
 
@@ -91,7 +91,7 @@ def report_attempt(
     tried_labels: list[str],
     error: str = "",
 ) -> None:
-    url = f"{WORK_BASE}/api/archive-attempt"
+    url = f"{BACKEND_BASE}/api/archive-attempt"
     try:
         _http_json(
             "POST",
@@ -110,7 +110,7 @@ def report_attempt(
 
 
 def attach_pdf(citekey: str, pdf_path: str) -> tuple[bool, str]:
-    """POST multipart to work /attach with citekey override."""
+    """POST multipart to the backend /attach with citekey override."""
     boundary = f"----paperintake{int(time.time())}{os.getpid()}"
     filename = Path(pdf_path).name
     with open(pdf_path, "rb") as f:
@@ -137,7 +137,7 @@ def attach_pdf(citekey: str, pdf_path: str) -> tuple[bool, str]:
     parts.append(f"--{boundary}--\r\n".encode("utf-8"))
     body = b"".join(parts)
 
-    url = f"{WORK_BASE}/attach"
+    url = f"{BACKEND_BASE}/attach"
     req = urllib.request.Request(
         url,
         data=body,
@@ -266,7 +266,7 @@ def process_entry(entry: dict, *, dry_run: bool = False) -> str:
 def run_loop(*, once: bool = False, dry_run: bool = False) -> int:
     _assert_home_host()
     print(
-        f"[archive] worker start host={_hostname()} work={WORK_BASE} "
+        f"[archive] worker start host={_hostname()} backend={BACKEND_BASE} "
         f"once={once} dry_run={dry_run}",
         flush=True,
     )
@@ -308,20 +308,20 @@ def run_loop(*, once: bool = False, dry_run: bool = False) -> int:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    global WORK_BASE
+    global BACKEND_BASE
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--once", action="store_true",
                    help="process at most one queue entry then exit")
     p.add_argument("--dry-run", action="store_true",
                    help="show mirrors + next queue entry without fetching")
     p.add_argument(
-        "--work-base",
+        "--backend-base",
         default=None,
-        help="override work base URL (default from PAPER_INTAKE_WORK_BASE)",
+        help="override backend URL (default from PAPER_INTAKE_BACKEND_BASE)",
     )
     args = p.parse_args(argv)
-    if args.work_base:
-        WORK_BASE = args.work_base.rstrip("/")
+    if args.backend_base:
+        BACKEND_BASE = args.backend_base.rstrip("/")
     return run_loop(once=args.once, dry_run=args.dry_run)
 
 

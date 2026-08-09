@@ -5,9 +5,8 @@
     <key>Label</key>
     <string>com.miyawaki.paper-intake-archive-worker</string>
 
-    <!-- Home-only: drains work's archive PDF queue via Sci-Hub / LibGen /
-         Anna's Archive. Campus blacklists those hosts; work must never
-         run this agent. Polls http://work.tail5169ee.ts.net:8765. -->
+    <!-- Home archive lane: drains the local paper-intake archive queue via
+         Sci-Hub / LibGen / Anna's Archive. -->
 
     <key>ProgramArguments</key>
     <array>
@@ -29,8 +28,8 @@
         <string>/opt/homebrew/bin:/Users/miyawaki/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
         <key>HOME</key>
         <string>/Users/miyawaki</string>
-        <key>PAPER_INTAKE_WORK_BASE</key>
-        <string>http://work.tail5169ee.ts.net:8765</string>
+        <key>PAPER_INTAKE_BACKEND_BASE</key>
+        <string>http://127.0.0.1:8765</string>
     </dict>
 
     <key>WorkingDirectory</key>

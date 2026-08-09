@@ -32,12 +32,11 @@ import digest_state
 import pdf_backlog
 import retry_queue
 
-# The backend is work-only so PDF fetches happen from Union's network.
-# Digest emails may be read on any machine, so link to work's Tailnet
-# address rather than localhost.
+# Digest emails may be read on any machine, so link to home's Tailnet
+# address rather than the colocated loopback endpoint.
 BACKLOG_URL = os.environ.get(
     'PAPER_INTAKE_BACKLOG_URL',
-    'http://work.tail5169ee.ts.net:8765/',
+    'http://home.tail5169ee.ts.net:8765/',
 )
 
 MAIL_TO = 'omiyawaki@icloud.com'

@@ -1,9 +1,13 @@
 import json
+import gzip
 import sqlite3
 import threading
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
 
 import pdf_backlog
 import pdf_backlog_server
@@ -244,6 +248,177 @@ def test_list_entries_tag_filter_excludes_other_projects(monkeypatch, tmp_path):
     assert [entry["citekey"] for entry in pdf_backlog.list_entries(tag="p011")] == [
         "ProjectPaper2026"
     ]
+
+
+def test_inaccessible_attachment_root_is_unavailable_not_missing_inventory(
+    monkeypatch,
+    tmp_path,
+):
+    index = tmp_path / "index.sqlite"
+    library = tmp_path / "glean"
+    library.mkdir()
+    monkeypatch.setattr(pdf_backlog, "GLEAN_INDEX", index)
+    monkeypatch.setattr(pdf_backlog, "GLEAN_LIBRARY", library)
+    monkeypatch.setattr(
+        pdf_backlog,
+        "library_access_status",
+        lambda: (False, "Operation not permitted"),
+    )
+    _create_index(index)
+    with sqlite3.connect(index) as conn:
+        conn.execute(
+            "INSERT INTO records (citekey, doi, title, added_at) VALUES (?, ?, ?, ?)",
+            ("Protected2026", "10.1000/protected", "Protected", "2026-05-01"),
+        )
+        conn.execute(
+            "INSERT INTO attachments (citekey, kind, path) VALUES (?, ?, ?)",
+            ("Protected2026", "main", "attachments/protected.pdf"),
+        )
+
+    with pytest.raises(pdf_backlog.LibraryUnavailableError):
+        pdf_backlog.list_entries()
+
+
+def test_library_access_status_does_not_hide_attachment_stat_permission_error(
+    monkeypatch,
+    tmp_path,
+):
+    library = tmp_path / "glean"
+    library.mkdir()
+    attachments = library / "attachments"
+    monkeypatch.setattr(pdf_backlog, "GLEAN_LIBRARY", library)
+    real_stat = Path.stat
+
+    def protected_stat(path, *args, **kwargs):
+        if path == attachments:
+            raise PermissionError(1, "Operation not permitted", str(path))
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", protected_stat)
+
+    accessible, detail = pdf_backlog.library_access_status()
+
+    assert accessible is False
+    assert "Operation not permitted" in detail
+
+
+def test_backlog_snapshot_prebuilds_gzip_and_supports_etag():
+    body = {
+        "count": 1,
+        "entries": [{"citekey": "One2026", "title": "x" * 1024}],
+        "scope": "global",
+        "tag": "",
+    }
+    cache = pdf_backlog_server.BacklogSnapshotCache(builder=lambda: body)
+    assert cache.refresh_now() is True
+
+    status, headers, payload = cache.response(accept_encoding="br, gzip")
+    assert status == 200
+    assert headers["Content-Encoding"] == "gzip"
+    assert json.loads(gzip.decompress(payload)) == body
+
+    status, conditional_headers, payload = cache.response(
+        if_none_match=headers["ETag"]
+    )
+    assert status == 304
+    assert conditional_headers["ETag"] == headers["ETag"]
+    assert payload == b""
+
+
+def test_backlog_snapshot_serves_last_complete_body_during_refresh():
+    refresh_started = threading.Event()
+    release_refresh = threading.Event()
+    calls = 0
+
+    def builder():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            count = 1
+        else:
+            refresh_started.set()
+            assert release_refresh.wait(timeout=2)
+            count = 2
+        return {"count": count, "entries": [], "scope": "global", "tag": ""}
+
+    cache = pdf_backlog_server.BacklogSnapshotCache(builder=builder)
+    assert cache.refresh_now() is True
+    cache.request_refresh()
+    assert refresh_started.wait(timeout=1)
+
+    start = time.perf_counter()
+    status, _, payload = cache.response()
+    elapsed = time.perf_counter() - start
+    assert status == 200
+    assert json.loads(payload)["count"] == 1
+    assert elapsed < 0.05
+
+    release_refresh.set()
+    deadline = time.time() + 2
+    while time.time() < deadline:
+        _, _, payload = cache.response()
+        if json.loads(payload)["count"] == 2:
+            break
+        time.sleep(0.01)
+    assert json.loads(payload)["count"] == 2
+
+
+def test_backlog_snapshot_retains_previous_body_after_refresh_failure():
+    should_fail = False
+
+    def builder():
+        if should_fail:
+            raise PermissionError(1, "Operation not permitted")
+        return {"count": 3, "entries": [], "scope": "global", "tag": ""}
+
+    cache = pdf_backlog_server.BacklogSnapshotCache(builder=builder)
+    assert cache.refresh_now() is True
+    _, headers, original = cache.response()
+    should_fail = True
+
+    assert cache.refresh_now() is False
+    status, stale_headers, stale = cache.response()
+    assert status == 200
+    assert stale == original
+    assert stale_headers["ETag"] == headers["ETag"]
+
+
+def test_backlog_health_reports_readiness_age_count_and_library_access(monkeypatch):
+    now = 100.0
+    cache = pdf_backlog_server.BacklogSnapshotCache(
+        builder=lambda: {
+            "count": 7,
+            "entries": [],
+            "scope": "global",
+            "tag": "",
+        },
+        clock=lambda: now,
+    )
+    monkeypatch.setattr(
+        pdf_backlog_server.pdf_backlog,
+        "library_access_status",
+        lambda: (True, ""),
+    )
+    assert cache.refresh_now() is True
+    now = 112.5
+
+    status, body = cache.health()
+
+    assert status == 200
+    assert body["ready"] is True
+    assert body["library_access"] is True
+    assert body["snapshot_age_seconds"] == 12.5
+    assert body["count"] == 7
+
+    monkeypatch.setattr(
+        pdf_backlog_server.pdf_backlog,
+        "library_access_status",
+        lambda: (False, "Operation not permitted"),
+    )
+    status, body = cache.health()
+    assert status == 503
+    assert body["snapshot_ready"] is True
+    assert body["library_access"] is False
 
 
 def test_api_backlog_count_matches_entry_snapshot(monkeypatch):

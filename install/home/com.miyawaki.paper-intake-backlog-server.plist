@@ -7,7 +7,7 @@
 
     <!-- Always-on backend HTTP server that renders the paper_intake PDF backlog.
          Binds 0.0.0.0:8765 so the digest email's link works from any host
-         reachable to work over Tailscale. Read-only; no auth. -->
+         reachable to home over Tailscale. Read-only; no auth. -->
 
     <key>ProgramArguments</key>
     <array>

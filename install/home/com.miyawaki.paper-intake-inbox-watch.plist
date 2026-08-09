@@ -5,7 +5,7 @@
     <key>Label</key>
     <string>com.miyawaki.paper-intake-inbox-watch</string>
 
-    <!-- Backend-side intake watcher. Triggers on change to
+    <!-- Home-backend intake watcher. Triggers on change to
          ~/Documents/glean/intake/ and also runs
          every 60 s as a fallback poll (catches files that arrived while
          this agent was offline or whose WatchPaths event got coalesced

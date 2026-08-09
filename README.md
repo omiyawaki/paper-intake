@@ -1,6 +1,6 @@
 # paper_intake
 
-Automates getting academic papers into glean from multiple sources, with an LLM-based relevance filter that decides what's worth saving. The active **publisher** backend runs on `work` so institutional PDF fetches originate from Union's network. Older paywalled papers that miss the publisher path are handed to a **home** archive worker (Sci-Hub / LibGen / Anna's Archive) because campus blacklists those hosts.
+Automates getting academic papers into glean from multiple sources, with an LLM-based relevance filter that decides what's worth saving. `home` is the sole backend for polling, publisher and open-access retrieval, the backlog API, digests, and the archive lane. Older paywalled papers that miss the publisher path are handed to the archive worker for Sci-Hub, LibGen, and Anna's Archive retrieval.
 
 ## Sources
 
@@ -38,7 +38,7 @@ resolver.py            DOI extraction, normalization, CrossRef metadata
 pdf_fetch.py           headless Chromium PDF acquisition (publisher / OA)
 archive_mirrors.py     live Sci-Hub / LibGen / Anna's Archive mirror discovery
 archive_fetch.py       home-side archive PDF downloaders
-archive_worker.py      home LaunchAgent: drain work archive queue → /attach
+archive_worker.py      home LaunchAgent: drain the local archive queue → /attach
 migrate_archive_pending.py  one-shot: route existing backlog to archive
 supersession.py        preprint→journal merge logic
 retry_queue.py         delayed re-check queue for not-yet-indexed DOIs
@@ -53,26 +53,25 @@ feeds.json             list of monitored journal RSS/Atom feeds (edit freely)
 decisions.py           user-decision capture (CLI: accept / reject / show)
 eval_filter.py         labeled-set evaluation harness for the filter
 recover_state.py       rebuild feed_state.json from live feed contents
-deploy.sh              rsync code/config to the backend host work without runtime state
+deploy.sh              rsync code/config to the home backend without runtime state
 
 interests.md           auto-generated
 interests_context.md   hand-curated
 library_publishers.md  local generated DOI-prefix inventory (git-ignored)
 
 install/
-  com.miyawaki.paperintake.plist      work-only launchd polling job
-  mm/*.plist                          legacy backend plists, installed on work
+  com.miyawaki.paperintake.plist      home launchd polling job
   mb/*.plist                          legacy local-frontend plists for mb only
-  home/*.plist                        home-only archive worker
+  home/*.plist                        backlog, digest, inbox, and archive jobs
   skills/add-paper/SKILL.md           Claude Code skill
   install.sh                          installs by host role
 ```
 
 ## PDF acquisition lanes
 
-1. **work (publisher / OA):** `glean add` / `glean backfill-pdfs` → `pdf_fetch.py` (institutional IP).
+1. **Publisher / OA:** `glean add` and `glean backfill-pdfs` call `pdf_fetch.py` on `home`.
 2. On first miss, if publication year ≤ current year − 1 → mark `archive_pending` in `pdf_backlog.json`.
-3. **home (archive):** `archive_worker.py` polls `http://work…:8765/api/archive-queue`, tries Sci-Hub (articles) or LibGen (books/chapters), then Anna's Archive, POSTs PDF to work `/attach`.
+3. **Archive:** `archive_worker.py` polls the colocated loopback API, tries Sci-Hub for articles or LibGen for books and chapters, then Anna's Archive, and posts the PDF to the local `/attach` endpoint.
 
 Mirror lists are refreshed from sci-hub.pub and open-slum.org (with static seed fallbacks).
 
@@ -90,9 +89,8 @@ Then per `SETUP.md`:
 - Edit `interests_context.md` to your preferences
 - Generate first `interests.md`: `paper-intake build-interests --bootstrap 3`
 
-Only `work` should run the publisher backend LaunchAgents. Running the
-installer on `home` installs the archive worker and disables stale
-publisher-backend jobs.
+Only `home` should run the backend LaunchAgents. Running the installer on
+`work` or `mm` removes and disables the retired jobs.
 
 ## Known machine-specific paths
 

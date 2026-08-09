@@ -1,13 +1,11 @@
 #!/bin/bash
-# Deploy paper_intake source to the canonical backend host (work).
+# Deploy paper_intake source to the canonical backend host (home).
 # Only syncs code + config. Never touches runtime state, logs, or lock files.
 #
-# The backend moved from `home` to `work` so PDF fetches see Union's
-# institutional IP — unlocks publisher subscriptions that the
-# residential home IP can't reach.
+# The home backend owns publisher, archive, queue, and digest roles.
 set -e
 
-DEST="work.tail5169ee.ts.net:tools/paper_intake/"
+DEST="home.tail5169ee.ts.net:tools/paper_intake/"
 SRC="$(dirname "$0")/"
 
 rsync -av \

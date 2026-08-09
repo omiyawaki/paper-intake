@@ -2,7 +2,7 @@
 """HTTP server that renders the paper_intake PDF backlog and accepts
 drag-and-drop uploads to attach PDFs.
 
-Runs as a KeepAlive LaunchAgent on work. Binds 0.0.0.0:8765 so the email
+Runs as a KeepAlive LaunchAgent on home. Binds 0.0.0.0:8765 so the email
 link works from any host reachable over Tailscale. Also exposes
 /api/archive-queue for the home archive worker (Sci-Hub/LibGen/AA).
 
@@ -16,8 +16,8 @@ Routes:
                        backlog, attach if matched.
 
 Security posture: read-only listing + upload endpoint. No auth. Binds
-to all interfaces, but mm lives behind the user's LAN + Tailscale, and
-the backlog JSON has no secrets. Uploads are capped at 50 MB and must
+to all interfaces, but home is reachable only through the user's LAN and
+Tailnet, and the backlog JSON has no secrets. Uploads are capped at 200 MB and must
 pass a %PDF- magic-byte check before we'll run them through pdftotext
 or glean.
 """
@@ -25,6 +25,8 @@ from __future__ import annotations
 
 import html as _html
 import http.server
+import gzip
+import hashlib
 import json
 import os
 import queue as _queue
@@ -36,6 +38,7 @@ import tempfile
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qs as _parse_qs, urlparse as _urlparse
@@ -716,7 +719,7 @@ def _glean_attach(citekey: str, pdf_path: Path) -> tuple[bool, str]:
 
 # ---------- SSE pub/sub ----------
 #
-# Push model so the mb-side native UI can drop manual polling. The
+# Push model so the native UI can drop manual polling. The
 # watcher thread checks a small set of state-file mtimes every
 # WATCH_INTERVAL_S; on any change it fans an event out to every
 # connected SSE subscriber. Each subscriber owns a bounded Queue —
@@ -762,7 +765,7 @@ def _sse_broadcast(event: str) -> None:
                 pass
 
 
-def _start_state_watcher() -> None:
+def _start_state_watcher(on_state_change=None) -> None:
     """Spawn a daemon thread that polls mtimes of the files driving the
     UI and broadcasts a typed event whenever any of them ticks.
 
@@ -807,6 +810,8 @@ def _start_state_watcher() -> None:
                             fired = True
                     if fired:
                         _sse_broadcast(event)
+                        if on_state_change is not None:
+                            on_state_change()
             except Exception:
                 pass
             time.sleep(WATCH_INTERVAL_S)
@@ -854,8 +859,8 @@ def _parse_backfill_iso(ts: str) -> float:
 
 
 def _backfill_entry_due(entry: dict, *, now: float) -> bool:
-    # Archive-routed entries are owned by the home worker (Sci-Hub /
-    # LibGen / Anna's Archive). work must not keep launching Chromium
+    # Archive-routed entries are owned by the archive worker (Sci-Hub /
+    # LibGen / Anna's Archive). The publisher lane must not keep launching Chromium
     # against paywalled Nature/Elsevier classics that already failed once.
     if pdf_backlog.is_archive_routed(entry):
         return False
@@ -1093,6 +1098,180 @@ _BACKLOG_RECONCILE_LOCK = threading.Lock()
 _BACKLOG_RECONCILE_LAST_OK = 0.0
 _BACKLOG_RECONCILE_RUNNING = False
 
+BACKLOG_SNAPSHOT_REFRESH_INTERVAL_S = 60.0
+
+
+@dataclass(frozen=True)
+class PublishedBacklogSnapshot:
+    body: dict
+    identity_body: bytes
+    gzip_body: bytes
+    etag: str
+    completed_at: float
+
+
+def _global_backlog_body() -> dict:
+    pdf_backlog.reconcile()
+    entries = pdf_backlog.list_entries(include_index_missing=True)
+    return {
+        'count': len(entries),
+        'entries': entries,
+        'scope': 'global',
+        'tag': '',
+    }
+
+
+class BacklogSnapshotCache:
+    """Thread-safe last-complete global backlog response."""
+
+    def __init__(self, builder=None, *, clock=time.time) -> None:
+        self._builder = builder or _global_backlog_body
+        self._clock = clock
+        self._lock = threading.RLock()
+        self._snapshot: PublishedBacklogSnapshot | None = None
+        self._last_error = ''
+        self._refreshing = False
+        self._refresh_requested = False
+        self._worker_running = False
+        self._started = False
+
+    def _refresh_once(self) -> bool:
+        try:
+            body = self._builder()
+            identity = json.dumps(
+                body,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(',', ':'),
+            ).encode('utf-8')
+            published = PublishedBacklogSnapshot(
+                body=body,
+                identity_body=identity,
+                gzip_body=gzip.compress(identity, mtime=0),
+                etag='"' + hashlib.sha256(identity).hexdigest() + '"',
+                completed_at=self._clock(),
+            )
+        except Exception as exc:
+            with self._lock:
+                self._last_error = str(exc)
+            sys.stderr.write(f'WARN: backlog snapshot refresh failed: {exc}\n')
+            sys.stderr.flush()
+            return False
+        with self._lock:
+            self._snapshot = published
+            self._last_error = ''
+        return True
+
+    def refresh_now(self) -> bool:
+        """Synchronously build one snapshot (primarily startup/tests)."""
+        with self._lock:
+            self._refreshing = True
+        try:
+            return self._refresh_once()
+        finally:
+            with self._lock:
+                self._refreshing = False
+
+    def request_refresh(self) -> None:
+        """Coalesce requests while retaining one trailing refresh."""
+        with self._lock:
+            self._refresh_requested = True
+            if self._worker_running:
+                return
+            self._worker_running = True
+        threading.Thread(
+            target=self._drain_refresh_requests,
+            daemon=True,
+            name='backlog-snapshot-refresh',
+        ).start()
+
+    def _drain_refresh_requests(self) -> None:
+        while True:
+            with self._lock:
+                if not self._refresh_requested:
+                    self._worker_running = False
+                    self._refreshing = False
+                    return
+                self._refresh_requested = False
+                self._refreshing = True
+            self._refresh_once()
+            with self._lock:
+                self._refreshing = False
+
+    def start(self, interval: float = BACKLOG_SNAPSHOT_REFRESH_INTERVAL_S) -> None:
+        with self._lock:
+            if self._started:
+                return
+            self._started = True
+        self.request_refresh()
+
+        def fallback() -> None:
+            while True:
+                time.sleep(interval)
+                self.request_refresh()
+
+        threading.Thread(
+            target=fallback,
+            daemon=True,
+            name='backlog-snapshot-fallback',
+        ).start()
+
+    def response(
+        self,
+        *,
+        accept_encoding: str = '',
+        if_none_match: str = '',
+    ) -> tuple[int, dict[str, str], bytes] | None:
+        with self._lock:
+            snapshot = self._snapshot
+        if snapshot is None:
+            return None
+        headers = {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-cache',
+            'Vary': 'Accept-Encoding',
+            'ETag': snapshot.etag,
+        }
+        if if_none_match == snapshot.etag:
+            headers['Content-Length'] = '0'
+            return 304, headers, b''
+        accepts_gzip = 'gzip' in {
+            item.split(';', 1)[0].strip().lower()
+            for item in accept_encoding.split(',')
+        }
+        payload = snapshot.gzip_body if accepts_gzip else snapshot.identity_body
+        if accepts_gzip:
+            headers['Content-Encoding'] = 'gzip'
+        headers['Content-Length'] = str(len(payload))
+        return 200, headers, payload
+
+    def health(self) -> tuple[int, dict]:
+        accessible, access_error = pdf_backlog.library_access_status()
+        with self._lock:
+            snapshot = self._snapshot
+            refreshing = self._refreshing
+            last_error = self._last_error
+        age = None if snapshot is None else max(
+            0.0,
+            self._clock() - snapshot.completed_at,
+        )
+        ready = snapshot is not None and accessible
+        body = {
+            'ok': ready,
+            'ready': ready,
+            'library_access': accessible,
+            'snapshot_ready': snapshot is not None,
+            'snapshot_age_seconds': age,
+            'count': 0 if snapshot is None else int(snapshot.body.get('count') or 0),
+            'refreshing': refreshing,
+            'last_refresh_error': last_error,
+            'library_access_error': access_error,
+        }
+        return (200 if ready else 503), body
+
+
+BACKLOG_SNAPSHOT_CACHE = BacklogSnapshotCache()
+
 
 def _with_operation_ack(body: dict, operation_id: str | None) -> dict:
     result = dict(body)
@@ -1233,6 +1412,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
         finally:
             _sse_unsubscribe(q)
 
+    def _backlog_snapshot(self) -> None:
+        response = BACKLOG_SNAPSHOT_CACHE.response(
+            accept_encoding=self.headers.get('Accept-Encoding', ''),
+            if_none_match=self.headers.get('If-None-Match', ''),
+        )
+        if response is None:
+            _, health = BACKLOG_SNAPSHOT_CACHE.health()
+            return self._json(503, {
+                'error': 'backlog snapshot unavailable',
+                **health,
+            })
+        status, headers, payload = response
+        self.send_response(status)
+        for key, value in headers.items():
+            self.send_header(key, value)
+        self.end_headers()
+        if payload:
+            self.wfile.write(payload)
+
     def do_GET(self):
         parsed = _urlparse(self.path)
         path = parsed.path
@@ -1245,22 +1443,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
         elif path == '/health':
-            self._json(200, {'ok': True, 'count': pdf_backlog.count()})
+            status, body = BACKLOG_SNAPSHOT_CACHE.health()
+            self._json(status, body)
         elif path == '/events':
             self._sse_stream()
         elif path == '/api/backlog':
-            # Read-only JSON feed consumed by the mb-side local UI server.
-            # Tailnet-only; no auth. Kept cheap (a few KB) so the mb page
-            # can poll every 10s without thinking about caching.
-            #
-            # Kick off a coalesced background reconcile so PDFs attached
-            # out-of-band drop off soon, while this request still returns
-            # the current backlog snapshot immediately.
-            try:
-                _reconcile_backlog_for_api()
-            except Exception as e:
-                sys.stderr.write(f'WARN: backlog reconcile failed: {e}\n')
-                sys.stderr.flush()
+            # Read-only JSON feed consumed by Glean Mac and the legacy UI.
+            # Tailnet-only; no auth.
             qs = _parse_qs(parsed.query)
             tag = (qs.get('tag', ['']) or [''])[0].strip() or None
             scope = (qs.get('scope', ['global']) or ['global'])[0].strip().lower()
@@ -1268,6 +1457,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._json(400, {
                     'error': "scope must be 'global' or 'tracked'",
                 })
+            if scope == 'global' and tag is None:
+                return self._backlog_snapshot()
+            # Tagged and tracked views are small and uncommon. Retain their
+            # on-demand schema while keeping reconciliation off the request.
+            try:
+                _reconcile_backlog_for_api()
+            except Exception as e:
+                sys.stderr.write(f'WARN: backlog reconcile failed: {e}\n')
+                sys.stderr.flush()
             include_index_missing = scope == 'global'
             entries = pdf_backlog.list_entries(
                 tag=tag,
@@ -1280,7 +1478,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 'tag': tag or '',
             })
         elif path == '/api/archive-queue':
-            # Home-side archive worker polls this over Tailscale. Entries
+            # The colocated archive worker polls this endpoint. Entries
             # are age-eligible publisher misses routed to Sci-Hub / LibGen
             # / Anna's Archive (campus blacklists those sources).
             try:
@@ -1794,7 +1992,8 @@ class ThreadedServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
 
 
 def main():
-    _start_state_watcher()
+    BACKLOG_SNAPSHOT_CACHE.start()
+    _start_state_watcher(on_state_change=BACKLOG_SNAPSHOT_CACHE.request_refresh)
     _start_backfill_worker()
     with ThreadedServer((BIND, PORT), Handler) as srv:
         print(f'pdf_backlog_server listening on {BIND}:{PORT}', flush=True)

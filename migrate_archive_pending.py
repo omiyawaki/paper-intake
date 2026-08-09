@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """One-shot: route age-eligible backlog entries to archive_pending.
 
-Run on work after deploying the archive handoff code so the existing
+Run on home after deploying the archive handoff code so the existing
 publisher-failed pile is drained by home without waiting for another
 Chromium miss.
 

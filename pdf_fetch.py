@@ -121,7 +121,7 @@ def build_candidates(doi: str, publisher_url: str) -> list[Candidate]:
     # /doi/pdf/<doi>?download=true. The download=true query forces the
     # Atypon endpoint to serve application/pdf directly instead of the
     # ePDF HTML wrapper. Paywalled — fetch only succeeds from a network
-    # the publisher recognizes as institutional (e.g. Union from work).
+    # the publisher recognizes from an authenticated browser session.
     if prefix == '10.1146':
         out.append(Candidate(
             'annualreviews-pdf-download',

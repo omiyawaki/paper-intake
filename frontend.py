@@ -7,22 +7,20 @@ is the HTTP UI for everything that needs human judgment — the backlog,
 PDF uploads, "maybe" paper review, proposed author additions.
 
 Currently installed on mb only (the laptop where the user downloads
-PDFs). mm runs pdf_backlog_server.py at the same port for its own
-backlog rendering; the two will likely converge over time as more
-human-in-the-loop features land here.
+PDFs). The home backend runs pdf_backlog_server.py at the same port.
 
-Why a separate UI on mb instead of just hitting mm's server:
-  Uploading a 40 MB PDF over Tailscale from mb to mm can take minutes
-  (mb and mm are often on different networks; Tailscale's direct path
+Why a separate UI on mb instead of just hitting the home server:
+  Uploading a 40 MB PDF over Tailscale from mb to home can take minutes
+  (the hosts are often on different networks; Tailscale's direct path
   still traverses the public internet with ~250 ms RTT). By routing
-  the file through iCloud Drive (write locally → sync → mm's
+  the file through iCloud Drive (write locally → sync → home's
   inbox_watcher attaches), both legs hit fast cloud endpoints —
   seconds instead of minutes.
 
 Responsibilities:
-  - GET  /             rendered backlog page; state fetched from mm
+  - GET  /             rendered backlog page; state fetched from home
   - GET  /health       local liveness + upstream status
-  - GET  /api/backlog  pass-through cache of mm's /api/backlog
+  - GET  /api/backlog  pass-through cache of home's /api/backlog
   - POST /attach       multipart file → atomic write into intake/
 
 No authentication; binds to 127.0.0.1 only.
@@ -46,18 +44,18 @@ from pathlib import Path
 
 PORT = 8765
 BIND = '127.0.0.1'
-MAX_UPLOAD_BYTES = 200 * 1024 * 1024   # 200 MB — more headroom than mm's
+MAX_UPLOAD_BYTES = 200 * 1024 * 1024   # 200 MB — local-save headroom
                                        # since the write is local-only
 INTAKE_DIR = Path.home() / 'Documents' / 'glean' / 'intake'
 LOG_PATH = Path.home() / 'Library' / 'Logs' / 'paper-intake-frontend.log'
 
-MM_BASE = 'http://work.tail5169ee.ts.net:8765'
-MM_API_URL = f'{MM_BASE}/api/backlog'
-MM_HEALTH_URL = f'{MM_BASE}/health'
-MM_FETCH_TIMEOUT_S = 4
+BACKEND_BASE = 'http://home.tail5169ee.ts.net:8765'
+BACKEND_API_URL = f'{BACKEND_BASE}/api/backlog'
+BACKEND_HEALTH_URL = f'{BACKEND_BASE}/health'
+BACKEND_FETCH_TIMEOUT_S = 4
 # worker.py --add can take a while (CrossRef + DOI resolution + PDF fetch).
 # Allow the home-side worker window plus a small proxy/client buffer.
-MM_REVIEW_ADD_TIMEOUT_S = 660
+BACKEND_REVIEW_ADD_TIMEOUT_S = 660
 
 _last_upstream: dict = {'fetched_at': 0.0, 'data': None, 'error': None}
 
@@ -77,13 +75,13 @@ def log(msg: str) -> None:
 # ---------- upstream state ----------
 
 def fetch_backlog() -> tuple[dict, str]:
-    """Pull backlog JSON from mm. Returns (data, error_message).
+    """Pull backlog JSON from home. Returns (data, error_message).
 
     On network failure or non-2xx, returns ({}, "<why>") so the UI can
     degrade gracefully — empty list + a banner.
     """
     try:
-        with urllib.request.urlopen(MM_API_URL, timeout=MM_FETCH_TIMEOUT_S) as r:
+        with urllib.request.urlopen(BACKEND_API_URL, timeout=BACKEND_FETCH_TIMEOUT_S) as r:
             if r.status != 200:
                 return {}, f'upstream status {r.status}'
             return json.loads(r.read().decode('utf-8')), ''
@@ -94,10 +92,10 @@ def fetch_backlog() -> tuple[dict, str]:
 
 
 def fetch_review_queue() -> tuple[dict, str]:
-    """Pull the maybe-queue from mm. Same shape as fetch_backlog."""
+    """Pull the maybe-queue from home. Same shape as fetch_backlog."""
     try:
         with urllib.request.urlopen(
-            f'{MM_BASE}/api/review-queue', timeout=MM_FETCH_TIMEOUT_S,
+            f'{BACKEND_BASE}/api/review-queue', timeout=BACKEND_FETCH_TIMEOUT_S,
         ) as r:
             if r.status != 200:
                 return {}, f'upstream status {r.status}'
@@ -109,10 +107,10 @@ def fetch_review_queue() -> tuple[dict, str]:
 
 
 def fetch_author_proposals() -> tuple[dict, str]:
-    """Pull the author-proposal list from mm."""
+    """Pull the author-proposal list from home."""
     try:
         with urllib.request.urlopen(
-            f'{MM_BASE}/api/author-proposals', timeout=MM_FETCH_TIMEOUT_S,
+            f'{BACKEND_BASE}/api/author-proposals', timeout=BACKEND_FETCH_TIMEOUT_S,
         ) as r:
             if r.status != 200:
                 return {}, f'upstream status {r.status}'
@@ -125,7 +123,7 @@ def fetch_author_proposals() -> tuple[dict, str]:
 
 # ---------- HTML ----------
 
-# Styling + JS duplicated from mm's pdf_backlog_server.py so the two
+# Styling + JS duplicated from home's pdf_backlog_server.py so the two
 # pages feel identical. If we ever factor them into a shared module,
 # both servers should import from it.
 THEME_CSS = """
@@ -563,7 +561,7 @@ DROP_JS = """
     };
     xhr.upload.onload = () => {
       setProgress(progressEl, 100,
-        'Saved locally — syncing to mm via iCloud…', 'indeterminate');
+        'Saved locally — syncing to home via iCloud…', 'indeterminate');
     };
     xhr.onload = () => {
       let j = {};
@@ -594,7 +592,7 @@ DROP_JS = """
     const baseline = parseInt(document.body.dataset.backlogCount || '0', 10);
     let lastPhase = 'syncing';
     setProgress(progressEl, 100,
-      'Saved locally — syncing to mm via iCloud…', 'indeterminate');
+      'Saved locally — syncing to home via iCloud…', 'indeterminate');
 
     const tick = async () => {
       let st = null;
@@ -605,26 +603,26 @@ DROP_JS = """
       } catch (_) { /* keep current phase, retry */ }
 
       if (st) {
-        // Terminal: mm parked it in unmatched/. Stop polling, leave
+        // Terminal: home parked it in unmatched/. Stop polling, leave
         // the message visible so the user can drop on a specific entry.
-        if (st.in_mm_unmatched) {
+        if (st.in_backend_unmatched) {
           setProgress(progressEl, 100,
             'No DOI match — parked in intake/unmatched/. Drop on a ' +
             'specific entry below to force-attach.', 'err');
           return;
         }
-        // mm-side processing: file is on mm but not yet moved.
-        if (st.in_mm_intake && lastPhase !== 'processing') {
+        // Backend processing: file is on home but not yet moved.
+        if (st.in_backend_intake && lastPhase !== 'processing') {
           setProgress(progressEl, 100,
-            'Synced to mm — extracting DOI + attaching…', 'indeterminate');
+            'Synced to home — extracting DOI + attaching…', 'indeterminate');
           lastPhase = 'processing';
         }
-        // Terminal: file vanished from both mb and mm intake. Use the
+        // Terminal: file vanished from both mb and home intake. Use the
         // backlog count as the tiebreaker between "attached" and
         // "removed for some other reason."
-        if (!st.in_mb_intake && !st.in_mm_intake && !st.in_mm_unmatched) {
-          if (typeof st.mm_backlog_count === 'number' &&
-              st.mm_backlog_count < baseline) {
+        if (!st.in_mb_intake && !st.in_backend_intake && !st.in_backend_unmatched) {
+          if (typeof st.backend_backlog_count === 'number' &&
+              st.backend_backlog_count < baseline) {
             setProgress(progressEl, 100, 'Attached to glean ✓', 'ok');
             showToast('Attached ✓', 'ok');
             // Tick the backlog counter down immediately for visual
@@ -637,7 +635,7 @@ DROP_JS = """
             return;
           }
           // File is gone but backlog didn't shrink. Likely a race —
-          // the watcher consumed the file but mm has not yet propagated
+          // the watcher consumed the file but home has not yet propagated
           // the JSON write iCloud-wise. Wait one more tick.
         }
       }
@@ -953,7 +951,7 @@ def render_page() -> str:
     banner = ''
     if err:
         banner = (
-            f'<div class="banner">Upstream (mm) unavailable — showing empty state. '
+            f'<div class="banner">Home backend unavailable — showing empty state. '
             f'<span class="mono">{_esc(err)}</span></div>'
         )
     if rerr and not err:
@@ -1027,12 +1025,12 @@ def render_page() -> str:
             f'<div style="margin-top:6px;margin-bottom:6px;">{pill}'
             f'<span class="t-muted" style="margin-left:10px;">'
             f'paper(s) in glean that still need a PDF. Drop below — the file '
-            f'lands in iCloud and mm auto-attaches within ~1 min.'
+            f'lands in iCloud and home auto-attaches within ~1 min.'
             f'</span></div>'
         )
         global_zone = (
             '<div id="drop-global" class="dropzone">'
-            'Drop a PDF here. Local save is instant; iCloud handles the mb→mm hop.'
+            'Drop a PDF here. Local save is instant; iCloud handles the hop to home.'
             '</div>'
         )
         entries_html = ''.join(_entry_html(e) for e in entries)
@@ -1060,12 +1058,12 @@ def render_page() -> str:
 <div class="wrap">
   <h1 class="t-default">paper_intake — PDF backlog</h1>
   <div class="t-muted" style="font-size:12px;">
-    Host {_esc(host)} · rendered {_esc(now)} · state mirrored from mm
+    Host {_esc(host)} · rendered {_esc(now)} · state mirrored from home
   </div>
   {body_inner}
   <div class="t-muted" style="margin-top:40px;font-size:11px;">
     Uploads land in <span class="mono">~/Documents/glean/intake/</span> on mb;
-    iCloud syncs to mm; inbox watcher attaches + removes. Non-matching PDFs
+    iCloud syncs to home; inbox watcher attaches + removes. Non-matching PDFs
     get parked in <span class="mono">intake/unmatched/</span>.
   </div>
 </div>
@@ -1273,9 +1271,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._json(502, {'ok': False, 'error': err})
             self._json(200, d)
         elif self.path.startswith('/api/intake-status'):
-            # mb-side status: combines local intake check (file still on
-            # mb means iCloud hasn't propagated mm's removal yet) with
-            # mm's intake/unmatched/backlog state.
+            # Combine local intake state with home's intake, unmatched, and
+            # backlog state.
             from urllib.parse import urlparse as _urlparse, parse_qs as _qs
             qs = _qs(_urlparse(self.path).query)
             fn = (qs.get('filename', ['']) or [''])[0]
@@ -1284,20 +1281,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             in_mb_intake = (INTAKE_DIR / fn).exists()
             try:
                 with urllib.request.urlopen(
-                    f'{MM_BASE}/api/intake-status?filename='
+                    f'{BACKEND_BASE}/api/intake-status?filename='
                     f'{urllib.parse.quote(fn)}',
-                    timeout=MM_FETCH_TIMEOUT_S,
+                    timeout=BACKEND_FETCH_TIMEOUT_S,
                 ) as r:
-                    mm = json.loads(r.read().decode('utf-8'))
+                    backend = json.loads(r.read().decode('utf-8'))
             except Exception as e:
-                mm = {'error': f'mm unreachable: {e}'}
+                backend = {'error': f'home unreachable: {e}'}
             self._json(200, {
                 'filename': fn,
                 'in_mb_intake': in_mb_intake,
-                'in_mm_intake': mm.get('in_intake'),
-                'in_mm_unmatched': mm.get('in_unmatched'),
-                'mm_backlog_count': mm.get('backlog_count'),
-                'mm_error': mm.get('error'),
+                'in_backend_intake': backend.get('in_intake'),
+                'in_backend_unmatched': backend.get('in_unmatched'),
+                'backend_backlog_count': backend.get('backlog_count'),
+                'backend_error': backend.get('error'),
             })
         else:
             self.send_response(404)
@@ -1307,7 +1304,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         cached = _cached_operation_response(self.headers.get(OPERATION_ID_HEADER))
         if cached is not None:
             return self._json(cached[0], cached[1])
-        # Proxy review-queue + author actions to mm. The Add path may
+        # Proxy review-queue + author actions to home. The Add path may
         # take tens of seconds (CrossRef + PDF fetch); the others are
         # instant. One unified proxy block handles all four.
         if self.path in ('/api/review/add', '/api/review/skip',
@@ -1317,12 +1314,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except ValueError:
                 length = 0
             body = self.rfile.read(length) if length else b''
-            timeout = (MM_REVIEW_ADD_TIMEOUT_S
+            timeout = (BACKEND_REVIEW_ADD_TIMEOUT_S
                        if self.path == '/api/review/add'
-                       else MM_FETCH_TIMEOUT_S)
+                       else BACKEND_FETCH_TIMEOUT_S)
             try:
                 req = urllib.request.Request(
-                    f'{MM_BASE}{self.path}',
+                    f'{BACKEND_BASE}{self.path}',
                     data=body, method='POST',
                     headers=_proxy_headers(self.headers),
                 )
@@ -1387,7 +1384,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json(500, {'ok': False, 'error': 'write_failed', 'detail': str(e)})
 
         # Per-entry drop sends a citekey hint. Stash it in a sidecar so
-        # mm's watcher knows to skip DOI extraction and force-attach to
+        # home's watcher knows to skip DOI extraction and force-attach to
         # the user-chosen record. Write the sidecar BEFORE the PDF so
         # the watcher always sees both at once (filename ordering
         # ensures the .citekey lands in the same iCloud sync window).

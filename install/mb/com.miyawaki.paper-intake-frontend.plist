@@ -7,11 +7,11 @@
 
     <!-- Human-facing UI for paper_intake. Binds 127.0.0.1:8765. Hosts
          the backlog page, accepts drag-and-drop PDF uploads (which
-         land in the iCloud-synced ~/Documents/glean/intake/ for mm's
+         land in the iCloud-synced ~/Documents/glean/intake/ for home's
          inbox watcher to attach), surfaces "maybe" papers for review,
          and lets the user accept/reject proposed author additions.
          Installed on mb only (the laptop where the user downloads
-         PDFs); mm has its own backlog server at the same port. -->
+         PDFs); home has its own backlog server at the same port. -->
 
     <key>ProgramArguments</key>
     <array>

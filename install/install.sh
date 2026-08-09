@@ -3,14 +3,13 @@
 # Run from the repo root: ./install/install.sh
 #
 # Layout:
-#   install/                  backend poller plist (work only)
-#   install/mm/               legacy backend plists, now installed on work
+#   install/                  home backend poller plist
+#   install/home/             remaining home backend plists
 #   install/mb/               legacy local-frontend plists for mb only
 #   install/skills/add-paper/ Claude Code skill (cross-machine)
 #
-# Dispatch is by LocalHostName. work is the active publisher backend;
-# home runs only the archive worker (Sci-Hub/LibGen/AA) because campus
-# blacklists those hosts.
+# Dispatch is by LocalHostName. home owns publisher, archive, queue, inbox,
+# and digest roles. The retired work/mm branch only removes old jobs.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/.." && pwd)"
@@ -46,6 +45,7 @@ disable_label() {
     launchctl bootout "gui/$UID_NUM" "$plist" >/dev/null 2>&1 || true
     launchctl disable "gui/$UID_NUM/$label" >/dev/null 2>&1 || true
     launchctl unload -w "$plist" >/dev/null 2>&1 || true
+    rm -f "$plist"
     echo "Disabled launchd job if present: $label"
 }
 
@@ -57,6 +57,17 @@ echo "Installed add-paper skill to $SKILL_DIR"
 
 if ! is_host_in "$HOST" home work mm mb; then
     echo "Warning: host '$HOST' has no paper_intake LaunchAgent role."
+    exit 0
+fi
+
+if is_host_in "$HOST" work mm; then
+    disable_label com.miyawaki.paperintake
+    disable_label com.miyawaki.paper-intake-digest
+    disable_label com.miyawaki.paper-intake-inbox-watch
+    disable_label com.miyawaki.paper-intake-backlog-server
+    disable_label com.miyawaki.paper-intake-frontend
+    disable_label com.miyawaki.paper-intake-archive-worker
+    echo "work/mm: paper-intake backend migrated to home; stale jobs removed."
     exit 0
 fi
 
@@ -75,25 +86,14 @@ fi
 
 # 2) LaunchAgents by host role.
 if is_host_in "$HOST" home; then
-    # home: no publisher backend; only the archive worker that can reach
-    # Sci-Hub / LibGen / Anna's Archive on the residential network.
-    disable_label com.miyawaki.paperintake
-    disable_label com.miyawaki.paper-intake-digest
-    disable_label com.miyawaki.paper-intake-inbox-watch
-    disable_label com.miyawaki.paper-intake-backlog-server
+    # home owns every backend role. Its residential network can use the
+    # publisher/OA path and the archive lane.
     disable_label com.miyawaki.paper-intake-frontend
-    for f in "$HERE/home"/*.plist; do
+    for f in "$HERE"/*.plist "$HERE/home"/*.plist; do
         [ -e "$f" ] || continue
         install_plist "$f"
     done
-    echo "home: installed archive worker only (publisher backend stays on work)."
-elif is_host_in "$HOST" work mm; then
-    disable_label com.miyawaki.paper-intake-frontend
-    disable_label com.miyawaki.paper-intake-archive-worker
-    for f in "$HERE"/*.plist "$HERE/mm"/*.plist; do
-        [ -e "$f" ] || continue
-        install_plist "$f"
-    done
+    echo "home: installed paper-intake backend and archive worker."
 elif is_host_in "$HOST" mb; then
     disable_label com.miyawaki.paper-intake-archive-worker
     for f in "$HERE/mb"/*.plist; do

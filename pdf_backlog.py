@@ -8,9 +8,8 @@ against glean on every digest run, so manually-attached PDFs drop off
 the list.
 
 Older papers (publication year ≤ current_year − 1) that miss the
-publisher fetch on work are routed to archive_pending so a home-side
-worker can try Sci-Hub / LibGen / Anna's Archive (campus blacklists
-those sources; home does not).
+publisher fetch are routed to archive_pending so the home archive worker
+can try Sci-Hub / LibGen / Anna's Archive.
 
 Surfaced via:
   - a count + link in the daily digest email
@@ -23,6 +22,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -55,6 +55,10 @@ FORM_ARTICLE = 'article'
 FORM_BOOK = 'book'
 LANE_SCIHUB = 'scihub'
 LANE_LIBGEN = 'libgen'
+
+
+class LibraryUnavailableError(RuntimeError):
+    """The protected Glean library cannot currently be inspected."""
 
 
 def _now() -> str:
@@ -138,6 +142,35 @@ def _normalize_timestamp(value: str) -> str:
 def _attachment_path(path: str) -> Path:
     p = Path(path).expanduser()
     return p if p.is_absolute() else GLEAN_LIBRARY / p
+
+
+def library_access_status() -> tuple[bool, str]:
+    """Probe the protected library root without classifying its contents."""
+    try:
+        root_stat = GLEAN_LIBRARY.stat()
+        if not stat.S_ISDIR(root_stat.st_mode):
+            return False, f'Glean library is not a directory: {GLEAN_LIBRARY}'
+        with os.scandir(GLEAN_LIBRARY) as entries:
+            next(entries, None)
+        attachments = GLEAN_LIBRARY / 'attachments'
+        try:
+            attachments_stat = attachments.stat()
+        except FileNotFoundError:
+            attachments_stat = None
+        if attachments_stat is not None:
+            if not stat.S_ISDIR(attachments_stat.st_mode):
+                return False, f'Glean attachments is not a directory: {attachments}'
+            with os.scandir(attachments) as entries:
+                next(entries, None)
+    except OSError as exc:
+        return False, f'{GLEAN_LIBRARY}: {exc}'
+    return True, ''
+
+
+def _require_library_access() -> None:
+    accessible, detail = library_access_status()
+    if not accessible:
+        raise LibraryUnavailableError(detail)
 
 
 def _is_readable_library_file(path: str) -> bool:
@@ -248,6 +281,9 @@ def _missing_entries_from_index(tag: Optional[str] = None) -> dict[str, dict]:
                     item['paths'].append(path)
     except sqlite3.Error:
         return {}
+
+    if any(item['paths'] for item in grouped.values()):
+        _require_library_access()
 
     entries: dict[str, dict] = {}
     for item in grouped.values():
@@ -406,9 +442,12 @@ def _readable_pdf_dois() -> set[str]:
     )
     try:
         with sqlite3.connect(f'file:{GLEAN_INDEX}?mode=ro', uri=True) as c:
+            rows = list(c.execute(q))
+            if rows:
+                _require_library_access()
             return {
                 doi.lower()
-                for doi, path in c.execute(q)
+                for doi, path in rows
                 if doi and _is_readable_library_file(path)
             }
     except sqlite3.Error:
@@ -422,9 +461,12 @@ def _readable_pdf_citekeys() -> set[str]:
     q = 'SELECT citekey, path FROM attachments'
     try:
         with sqlite3.connect(f'file:{GLEAN_INDEX}?mode=ro', uri=True) as c:
+            rows = list(c.execute(q))
+            if rows:
+                _require_library_access()
             return {
                 citekey.lower()
-                for citekey, path in c.execute(q)
+                for citekey, path in rows
                 if citekey and _is_readable_library_file(path)
             }
     except sqlite3.Error:
@@ -646,7 +688,7 @@ def _enrich_entry_metadata(entry: dict) -> None:
 
 
 def is_archive_routed(entry: dict) -> bool:
-    """True when work publisher backfill must skip this entry."""
+    """True when publisher backfill must skip this archive-owned entry."""
     return bool(entry.get('archive_state'))
 
 
@@ -715,8 +757,8 @@ def maybe_route_to_archive(
     resolved_year = resolve_year(year=year, citekey=citekey, doi=doi)
     if not is_archive_age_eligible(resolved_year):
         return 'publisher_failed'
-    # Don't re-open a failed archive entry into pending just because
-    # work re-queued publisher tried labels; home owns retries via cooldown.
+    # Don't re-open a failed archive entry into pending just because the
+    # publisher lane re-queued tried labels; the archive lane owns retries.
     data = _load()
     key = _entry_key(doi, citekey)
     existing = data.get(key) if key else None
@@ -821,7 +863,7 @@ def migrate_age_eligible_to_archive() -> int:
     """One-shot: mark stored publisher-failed entries archive_pending.
 
     Used after deploy so the existing backlog drains via home without
-    waiting for another work publisher miss. Returns number newly routed.
+    waiting for another publisher miss. Returns number newly routed.
     """
     data = _load()
     routed = 0

@@ -5,7 +5,7 @@ from pdf_backlog_server import (
     _review_add_worker_timeout_body,
     _with_operation_ack,
 )
-from frontend import MM_REVIEW_ADD_TIMEOUT_S, _proxy_headers
+from frontend import BACKEND_REVIEW_ADD_TIMEOUT_S, _proxy_headers
 
 
 def test_operation_ack_is_added_when_header_present():
@@ -42,7 +42,7 @@ def test_frontend_proxy_forwards_operation_id_header():
 
 def test_review_add_timeouts_cover_full_worker_pipeline():
     assert REVIEW_ADD_WORKER_TIMEOUT_S == 600
-    assert MM_REVIEW_ADD_TIMEOUT_S == REVIEW_ADD_WORKER_TIMEOUT_S + 60
+    assert BACKEND_REVIEW_ADD_TIMEOUT_S == REVIEW_ADD_WORKER_TIMEOUT_S + 60
 
 
 def test_review_add_worker_timeout_body_is_human_readable():

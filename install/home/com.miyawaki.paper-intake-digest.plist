@@ -5,7 +5,7 @@
     <key>Label</key>
     <string>com.miyawaki.paper-intake-digest</string>
 
-    <!-- Mails a summary of everything the work-side intake worker did
+    <!-- Mails a summary of everything the home-side intake worker did
          since the last digest run, then archives the pending JSONL.
          Paired with worker.py's _emit_digest_events: every scanned
          email now leaves the INBOX regardless of outcome, and the
@@ -33,7 +33,7 @@
         <key>HOME</key>
         <string>/Users/miyawaki</string>
         <key>PAPER_INTAKE_BACKLOG_URL</key>
-        <string>http://work.tail5169ee.ts.net:8765/</string>
+        <string>http://home.tail5169ee.ts.net:8765/</string>
     </dict>
 
     <key>WorkingDirectory</key>
