@@ -69,6 +69,19 @@ def test_work_type_blacklist_blocks_reviews_and_proceedings_but_not_book_chapter
     assert resolver.blacklisted_work_type_reason({"type": "journal-article"}) is None
 
 
+def test_crossref_publication_date_prefers_complete_date_without_inventing_months():
+    message = {
+        "published": {"date-parts": [[2026]]},
+        "published-online": {"date-parts": [[2026, 5, 3]]},
+        "published-print": {"date-parts": [[2026, 6, 1]]},
+    }
+
+    assert resolver._crossref_publication_date(message) == "2026-05-03"
+    assert resolver._crossref_publication_date({
+        "issued": {"date-parts": [[1995]]},
+    }) is None
+
+
 def test_investigate_normalizes_legacy_doi_format_suffix(monkeypatch):
     calls = []
 

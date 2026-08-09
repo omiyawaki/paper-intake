@@ -24,7 +24,7 @@ import re
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from email import policy
 from typing import Optional
 
@@ -458,10 +458,29 @@ def doi_from_page(url: str, timeout: float = 10.0) -> Optional[str]:
     return None
 
 
+def _crossref_publication_date(message: dict) -> Optional[str]:
+    """Return the best complete publication date in ISO form.
+
+    Crossref deposits often include several date fields, and older deposits
+    may contain only a year. Prefer the canonical published date, then online
+    and print dates, but never invent January 1 for partial date parts.
+    """
+    for key in ('published', 'published-online', 'published-print', 'issued'):
+        date_parts = (message.get(key) or {}).get('date-parts') or []
+        if not date_parts or len(date_parts[0]) < 3:
+            continue
+        try:
+            return date(*map(int, date_parts[0][:3])).isoformat()
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
 def crossref_metadata(doi: str, timeout: float = 10.0) -> Optional[dict]:
     """Fetch title + authors + journal + abstract for a DOI from CrossRef.
 
-    Returns dict with keys: title, authors, journal, abstract, year, type.
+    Returns dict with keys: title, authors, journal, abstract, year,
+    published_at, and type.
     None on failure. Abstract may be empty if CrossRef has no abstract for
     the DOI (common for older or non-Crossref-deposited papers).
     """
@@ -504,6 +523,7 @@ def crossref_metadata(doi: str, timeout: float = 10.0) -> Optional[dict]:
         'journal': journal,
         'abstract': abstract,
         'year': year,
+        'published_at': _crossref_publication_date(msg),
         'type': msg.get('type') or '',
     }
 
