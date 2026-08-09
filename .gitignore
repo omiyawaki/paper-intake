@@ -1,5 +1,6 @@
 # Runtime logs
 *.log
+.custom_poller.lock
 
 # Local state files (machine-specific)
 nnw_processed.json
