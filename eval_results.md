@@ -1,5 +1,7 @@
 # Relevance filter eval — backend=consensus
 
+**Note:** This is historical evaluation data from when the filter used all four backends (claude+codex+gemini+grok). The filter now defaults to Grok only for new installations.
+
 ## Per-bucket accuracy
 
 | Bucket | Total | Decisions | Expected | Match | Match% |

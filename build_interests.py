@@ -1,10 +1,12 @@
 """Build a draft `interests.md` from a sample of the user's glean library.
 
 Samples ~200 recent + 50 older entries, hands the title/journal/author/year
-list to Claude (via the `claude` CLI, subscription-billed) and asks it to
-characterize the user's research interests as a structured profile.
+list to an LLM (via the `grok` CLI by default) and asks it to characterize
+the user's research interests as a structured profile.
 
 The result is the LLM's first-pass guess. The user is expected to edit it.
+
+Use --cli to specify a different LLM CLI (claude, grok, etc).
 """
 from __future__ import annotations
 
@@ -156,36 +158,55 @@ CRITICAL OUTPUT RULES — these override your default behavior:
 - Output ONLY the raw markdown content, starting with the literal text "# Research interests" and ending with the blockquote line. Nothing before, nothing after."""
 
 
-def call_claude(prompt: str, model: str = 'sonnet',
-                timeout: int = 180) -> str:
-    """Invoke `claude --print` for a one-shot subscription-billed call.
-
-    Notes:
-    - Do NOT use --bare; it disables OAuth/keychain reads and falls back
-      to ANTHROPIC_API_KEY only. Subscription billing needs OAuth creds.
-    - --disallowedTools '*' is critical. Without it, Claude Code may try to
-      use Write/Edit tools to deliver its answer as a file, get permission-
-      denied, and then wrap the content in a hedging preamble/postamble.
+def call_llm(prompt: str, cli: str = 'grok', model: Optional[str] = None,
+             timeout: int = 180) -> str:
+    """Invoke an LLM CLI for a one-shot call.
+    
+    Supports:
+    - grok: xAI grok CLI (headless single-turn mode)
+    - claude: Anthropic claude-code CLI (subscription-billed)
+    
+    The grok CLI is the default and does not require a subscription.
     """
-    r = subprocess.run(
-        ['claude', '--print', '--model', model,
-         '--disallowedTools', 'Write', 'Edit', 'MultiEdit', 'Bash',
-         'NotebookEdit', 'Read', 'Glob', 'Grep', 'TodoWrite'],
-        input=prompt, capture_output=True, text=True, timeout=timeout,
-    )
-    if r.returncode != 0:
-        raise RuntimeError(f'claude CLI failed: {r.stderr.strip() or r.stdout.strip()}')
-    out = r.stdout.strip()
-    # Strip outer code fence if present (Claude sometimes wraps answers).
-    if out.startswith('```'):
-        lines = out.split('\n')
-        # Drop opening fence line and closing fence line if present.
-        if lines and lines[0].startswith('```'):
-            lines = lines[1:]
-        if lines and lines[-1].strip() == '```':
-            lines = lines[:-1]
-        out = '\n'.join(lines).strip()
-    return out
+    if cli == 'grok':
+        cmd = ['grok', '-p', prompt,
+               '--output-format', 'plain',
+               '--verbatim',
+               '--no-plan',
+               '--no-subagents',
+               '--no-memory',
+               '--disable-web-search']
+        if model:
+            cmd += ['-m', model]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        if r.returncode != 0:
+            raise RuntimeError(f'grok CLI failed: {r.stderr.strip() or r.stdout.strip()}')
+        return r.stdout.strip()
+    
+    elif cli == 'claude':
+        # Claude Code subscription mode
+        cmd = ['claude', '--print']
+        if model:
+            cmd += ['--model', model]
+        cmd += ['--disallowedTools', 'Write', 'Edit', 'MultiEdit', 'Bash',
+                'NotebookEdit', 'Read', 'Glob', 'Grep', 'TodoWrite']
+        r = subprocess.run(cmd, input=prompt, capture_output=True, text=True,
+                          timeout=timeout)
+        if r.returncode != 0:
+            raise RuntimeError(f'claude CLI failed: {r.stderr.strip() or r.stdout.strip()}')
+        out = r.stdout.strip()
+        # Strip outer code fence if present (Claude sometimes wraps answers).
+        if out.startswith('```'):
+            lines = out.split('\n')
+            if lines and lines[0].startswith('```'):
+                lines = lines[1:]
+            if lines and lines[-1].strip() == '```':
+                lines = lines[:-1]
+            out = '\n'.join(lines).strip()
+        return out
+    
+    else:
+        raise ValueError(f'unknown LLM CLI: {cli!r}. Supported: grok, claude')
 
 
 SYNTHESIS_PROMPT = """You produced {n} independent characterizations of a \
@@ -214,7 +235,8 @@ CRITICAL OUTPUT RULES — these override your default behavior:
   and ending with the blockquote line."""
 
 
-def build_one_draft(seed: int, model: str, verbose: bool = True) -> str:
+def build_one_draft(seed: int, cli: str, model: Optional[str],
+                    verbose: bool = True) -> str:
     sample, summary = sample_library(seed=seed)
     bucket_lines = '\n'.join(
         f'- {name} ({info["years"]}): {info["sampled"]} of {info["pool"]} sampled'
@@ -231,7 +253,7 @@ def build_one_draft(seed: int, model: str, verbose: bool = True) -> str:
     if verbose:
         print(f'  draft seed={seed}: prompt {len(prompt):,} chars',
               file=sys.stderr)
-    return call_claude(prompt, model=model)
+    return call_llm(prompt, cli=cli, model=model)
 
 
 def main():
@@ -242,18 +264,24 @@ def main():
                     help='number of independent drafts to produce, then '
                          'synthesize. 1 = single draft, no synthesis. '
                          'Default 3 for robustness.')
-    ap.add_argument('--model', default='sonnet')
+    ap.add_argument('--cli', default='grok',
+                    choices=['grok', 'claude'],
+                    help='LLM CLI to use (default: grok)')
+    ap.add_argument('--model', default=None,
+                    help='model name to pass to the CLI (optional)')
     ap.add_argument('--seed-base', type=int, default=0,
                     help='base seed; drafts use seed_base + i')
     ap.add_argument('--keep-drafts', action='store_true',
                     help='write each individual draft to <out>.draft<N>.md')
     args = ap.parse_args()
 
-    print(f'Building {args.bootstrap} draft(s) with model={args.model}...',
+    cli_display = f'{args.cli}' + (f' --model {args.model}' if args.model else '')
+    print(f'Building {args.bootstrap} draft(s) with {cli_display}...',
           file=sys.stderr)
     drafts = []
     for i in range(args.bootstrap):
-        d = build_one_draft(seed=args.seed_base + i, model=args.model)
+        d = build_one_draft(seed=args.seed_base + i, cli=args.cli,
+                           model=args.model)
         drafts.append(d)
         if args.keep_drafts:
             p = f'{args.out}.draft{i+1}.md'
@@ -271,8 +299,9 @@ def main():
         merged = sep.join(
             f'DRAFT {i+1}:\n\n{d}' for i, d in enumerate(drafts)
         )
-        final = call_claude(
+        final = call_llm(
             SYNTHESIS_PROMPT.format(n=len(drafts), drafts=merged),
+            cli=args.cli,
             model=args.model,
         )
 

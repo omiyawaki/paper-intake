@@ -5,16 +5,15 @@ or skipped. Reads two profile files:
     - interests.md         (auto-generated topic profile from library)
     - interests_context.md (hand-curated philosophical preferences)
 
-Four LLM backends run in parallel for the default 'consensus' mode; majority
-vote (with tie -> maybe) produces the final decision. Each is invoked via its
-subscription CLI:
-    - claude:  anthropic claude-code CLI (default: haiku)
-    - codex:   openai codex CLI
-    - gemini:  Google Antigravity CLI (agy)
-    - grok:    xAI grok CLI (headless -p + sandboxed)
+The default 'consensus' mode now uses only Grok (xAI grok CLI, headless -p +
+sandboxed). Legacy backends (claude, codex, gemini) are still available for
+backward compatibility via explicit --backend flags, but are no longer required.
 
-Claude/codex use JSON-Schema-constrained output; gemini/grok are prompted for
-JSON and parsed defensively.
+To use multiple backends, pass a comma-separated list to --backend-allowlist:
+    --backend-allowlist grok,claude
+
+For 'consensus' with no allowlist, Grok is the only backend. If Grok is missing,
+the filter fails with a clear error naming Grok specifically.
 """
 from __future__ import annotations
 
@@ -608,20 +607,61 @@ _BACKEND_FNS = {
 }
 
 
+def _get_consensus_backends(allowlist: Optional[list[str]] = None) -> dict:
+    """Return the backends to use for consensus mode.
+    
+    If allowlist is None, default to grok only.
+    If allowlist is provided, validate and return those backends.
+    """
+    if allowlist is None:
+        # Default: Grok only
+        if 'grok' not in _BACKEND_FNS:
+            raise RuntimeError(
+                'Grok backend is not available. '
+                'The grok CLI is required for the default relevance filter. '
+                'Install it or pass --backend-allowlist with available backends.'
+            )
+        return {'grok': _BACKEND_FNS['grok']}
+    
+    # Validate allowlist
+    backends = {}
+    for name in allowlist:
+        if name not in _BACKEND_FNS:
+            raise ValueError(f'unknown backend {name!r}')
+        backends[name] = _BACKEND_FNS[name]
+    
+    if not backends:
+        raise ValueError('backend allowlist is empty; at least one backend is required')
+    
+    return backends
+
+
 def classify_paper(meta: PaperMeta, backend: str = 'consensus',
                    model: Optional[str] = None,
-                   parallel: bool = True) -> Verdict:
+                   parallel: bool = True,
+                   backend_allowlist: Optional[list[str]] = None) -> Verdict:
+    """Classify a paper using one or more LLM backends.
+    
+    Args:
+        meta: Paper metadata to classify
+        backend: 'consensus' (default), or a specific backend name
+        model: Optional model name to pass to the backend
+        parallel: If True, run consensus backends in parallel
+        backend_allowlist: For consensus mode, list of backend names to use.
+                          If None, defaults to ['grok'] only.
+    """
     prompt = build_prompt(meta)
     if backend in _BACKEND_FNS:
         return _BACKEND_FNS[backend](prompt, model)
     if backend == 'consensus':
-        # All four backends (claude+codex+gemini+grok), parallel, then
-        # reconcile by majority vote (see reconcile() for tie rules).
-        if parallel:
+        # Run allowed backends (default: grok only), then reconcile.
+        backends = _get_consensus_backends(backend_allowlist)
+        
+        if parallel and len(backends) > 1:
             from concurrent.futures import ThreadPoolExecutor
-            with ThreadPoolExecutor(max_workers=4) as ex:
+            with ThreadPoolExecutor(max_workers=len(backends)) as ex:
                 futs = {b: ex.submit(fn, prompt, model)
-                        for b, fn in _BACKEND_FNS.items()}
+                        for b, fn in backends.items()}
                 verdicts = []
                 for b, fut in futs.items():
                     try:
@@ -632,15 +672,26 @@ def classify_paper(meta: PaperMeta, backend: str = 'consensus',
                         sys.stderr.write(f'WARN: {b} backend failed: {e}\n')
         else:
             verdicts = []
-            for b, fn in _BACKEND_FNS.items():
+            for b, fn in backends.items():
                 try:
                     verdicts.append(fn(prompt, model))
                 except BackendUnavailable as e:
                     sys.stderr.write(f'INFO: {b} backend skipped: {e}\n')
                 except Exception as e:
                     sys.stderr.write(f'WARN: {b} backend failed: {e}\n')
+        
         if not verdicts:
-            raise RuntimeError('all backends failed')
+            # Provide a clear error message
+            tried = ', '.join(backends.keys())
+            if backend_allowlist is None:
+                raise RuntimeError(
+                    f'Grok backend failed. The grok CLI is required for the '
+                    f'default relevance filter. Ensure it is installed and working.'
+                )
+            raise RuntimeError(
+                f'All backends failed: {tried}. At least one working backend '
+                f'is required.'
+            )
         return reconcile(*verdicts)
     raise ValueError(f'unknown backend {backend!r}')
 
@@ -658,11 +709,21 @@ def main():
     ap.add_argument('--backend',
                     choices=['claude', 'codex', 'gemini', 'grok', 'consensus', 'all'],
                     default='consensus',
-                    help='consensus = run all four (claude+codex+gemini+grok), '
-                         'reconcile via majority vote (default). all = run all '
-                         'and print each verdict separately.')
+                    help='consensus = run allowed backends (default: grok only), '
+                         'reconcile via majority vote. all = run all available '
+                         'backends and print each verdict separately. '
+                         'Or specify a single backend name.')
+    ap.add_argument('--backend-allowlist',
+                    help='Comma-separated list of backends to use in consensus mode. '
+                         'Default: grok. Example: --backend-allowlist grok,claude')
     ap.add_argument('--model', default=None)
     args = ap.parse_args()
+    
+    # Parse allowlist if provided
+    allowlist = None
+    if args.backend_allowlist:
+        allowlist = [b.strip() for b in args.backend_allowlist.split(',') if b.strip()]
+    
     meta = PaperMeta(title=args.title, authors=args.authors,
                      journal=args.journal, abstract=args.abstract,
                      doi=args.doi)
@@ -676,7 +737,8 @@ def main():
             print(json.dumps(asdict(v), indent=2))
     else:
         try:
-            v = classify_paper(meta, backend=args.backend, model=args.model)
+            v = classify_paper(meta, backend=args.backend, model=args.model,
+                             backend_allowlist=allowlist)
         except Exception as e:
             print(f'{args.backend}: ERROR {e}', file=sys.stderr)
             sys.exit(1)
