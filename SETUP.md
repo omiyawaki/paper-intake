@@ -7,8 +7,8 @@ Documents-based Glean library remains the source of truth.
 Two intake sources, one downstream pipeline:
 
 - **Google Scholar email alerts** — reactive (Mail rule fires worker per alert)
-- **Journal RSS/Atom feeds** — active direct polling via custom_poller.py (launchd --tick, conditional GET, per-feed cadence, 4-LLM council filter)
-- **Direct CLI** (`worker.py --add <doi>` or via the `add-paper` Claude skill)
+- **Journal RSS/Atom feeds** — active direct polling via custom_poller.py (launchd --tick, conditional GET, per-feed cadence, LLM relevance filter)
+- **Direct CLI** (`worker.py --add <doi>` or via the `add-paper` skill for Grok/Cursor)
 
 ## Files
 
@@ -17,7 +17,7 @@ Two intake sources, one downstream pipeline:
   resolver.py              DOI extraction; data-driven via publishers.json
   pdf_fetch.py             PDF acquisition via headless Chromium (Playwright)
   worker.py                core add pipeline (--eml / --message-id / --scan / --add)
-  relevance_filter.py      LLM-based save|maybe|skip classifier (4-LLM council: claude+codex+gemini+grok)
+  relevance_filter.py      LLM-based save|maybe|skip classifier (default: grok only)
   routing.py               shared verdict routing (save/maybe/skip) + journal name helper
   custom_poller.py         active RSS poller (direct feeds.json, conditional GET, cadence)
   cadence.py               per-feed polling cadence logic
@@ -74,7 +74,7 @@ The installed home launchd job (`com.miyawaki.paperintake.plist`) runs
 2. For each feed whose `next_poll_at` is due, does a conditional GET and parses
    new entries.
 3. Extracts DOI + metadata (with CrossRef fallback).
-4. Runs candidates through the 4-LLM council relevance filter.
+4. Runs candidates through the LLM relevance filter (default: grok only).
 5. Routes:
    - `save`  → `worker.py --add <doi>`
    - `maybe` → appended to `review_queue.md` for your review
@@ -103,8 +103,9 @@ paper-intake decisions show -n 20
 ```
 The relevance filter reads the most recent ~12 decisions on every call as few-shot calibration. To regenerate the topic profile after substantial library growth:
 ```bash
-paper-intake build-interests --bootstrap 3
+paper-intake build-interests --bootstrap 3 --cli grok
 ```
+The default CLI is `grok`. Use `--cli claude` if you have Claude installed and prefer it.
 `interests_context.md` is hand-curated and never auto-regenerated.
 
 ## Dependencies
@@ -162,7 +163,7 @@ paper-intake add "arXiv:2401.12345"
 paper-intake add "https://doi.org/10.1038/s41586-023-06185-3"
 ```
 
-Goes through the same pipeline as the email-triggered flow: dedup, quick-add, field cleanup, PDF fetch, supersession check, bibmatch sync. There's also a Claude Code skill at `~/.claude/skills/add-paper/` so any session can invoke this when the user asks naturally ("add this paper to my library").
+Goes through the same pipeline as the email-triggered flow: dedup, quick-add, field cleanup, PDF fetch, supersession check, bibmatch sync. There's also an `add-paper` skill installed at `~/.claude/skills/add-paper/` and `~/.grok/skills/add-paper/` so LLM sessions can invoke this when the user asks naturally ("add this paper to my library").
 
 ### Process a saved .eml (no Mail interaction, good for tests)
 

@@ -49,11 +49,16 @@ disable_label() {
     echo "Disabled launchd job if present: $label"
 }
 
-# 1) Claude Code skill for "add this paper" CLI invocations.
-SKILL_DIR="$HOME/.claude/skills/add-paper"
-mkdir -p "$SKILL_DIR"
-install -m 644 "$HERE/skills/add-paper/SKILL.md" "$SKILL_DIR/SKILL.md"
-echo "Installed add-paper skill to $SKILL_DIR"
+# 1) LLM skills for "add this paper" CLI invocations.
+# Install to both .claude and .grok (and .cursor if exists) for compatibility.
+for SKILL_BASE in "$HOME/.claude" "$HOME/.grok" "$HOME/.cursor"; do
+    if [ -d "$SKILL_BASE" ] || [ "$SKILL_BASE" = "$HOME/.grok" ]; then
+        SKILL_DIR="$SKILL_BASE/skills/add-paper"
+        mkdir -p "$SKILL_DIR"
+        install -m 644 "$HERE/skills/add-paper/SKILL.md" "$SKILL_DIR/SKILL.md"
+        echo "Installed add-paper skill to $SKILL_DIR"
+    fi
+done
 
 if ! is_host_in "$HOST" home work mm mb; then
     echo "Warning: host '$HOST' has no paper_intake LaunchAgent role."

@@ -36,7 +36,74 @@ def test_reconcile_reason_starts_with_all_backend_votes():
     assert "grok=save/high" in head
 
 
+def test_consensus_defaults_to_grok_only(monkeypatch):
+    """Default consensus mode uses only Grok, no longer requires all four backends."""
+    monkeypatch.setattr(rf, "build_prompt", lambda meta: "prompt")
+    
+    def grok(_prompt, _model):
+        return _verdict("grok")
+    
+    monkeypatch.setattr(
+        rf,
+        "_BACKEND_FNS",
+        {
+            "grok": grok,
+            # Other backends not called
+        },
+    )
+    
+    result = rf.classify_paper(
+        rf.PaperMeta(title="T", authors="A"),
+        backend="consensus",
+    )
+    
+    assert result.backend == "grok"
+    assert result.decision == "save"
+
+
+def test_consensus_with_allowlist_uses_specified_backends(monkeypatch):
+    """Consensus with allowlist uses only the specified backends."""
+    monkeypatch.setattr(rf, "build_prompt", lambda meta: "prompt")
+    
+    monkeypatch.setattr(
+        rf,
+        "_BACKEND_FNS",
+        {
+            "claude": lambda _p, _m: _verdict("claude"),
+            "codex": lambda _p, _m: _verdict("codex"),
+            "gemini": lambda _p, _m: _verdict("gemini"),
+            "grok": lambda _p, _m: _verdict("grok"),
+        },
+    )
+    
+    result = rf.classify_paper(
+        rf.PaperMeta(title="T", authors="A"),
+        backend="consensus",
+        backend_allowlist=["grok", "claude"],
+        parallel=False,
+    )
+    
+    assert result.backend == "grok+claude"
+
+
+def test_consensus_grok_missing_fails_with_clear_error(monkeypatch):
+    """When Grok is missing and no allowlist provided, fail with clear error."""
+    monkeypatch.setattr(rf, "build_prompt", lambda meta: "prompt")
+    monkeypatch.setattr(rf, "_BACKEND_FNS", {})  # No backends available
+    
+    try:
+        rf.classify_paper(
+            rf.PaperMeta(title="T", authors="A"),
+            backend="consensus",
+        )
+        assert False, "Expected RuntimeError"
+    except RuntimeError as e:
+        assert "Grok backend is not available" in str(e)
+        assert "grok CLI is required" in str(e)
+
+
 def test_consensus_logs_expected_backend_unavailable_as_skip(monkeypatch, capsys):
+    """When one backend is unavailable but others succeed, continue with the rest."""
     monkeypatch.setattr(rf, "build_prompt", lambda meta: "prompt")
 
     def claude(_prompt, _model):
@@ -56,6 +123,7 @@ def test_consensus_logs_expected_backend_unavailable_as_skip(monkeypatch, capsys
     result = rf.classify_paper(
         rf.PaperMeta(title="T", authors="A"),
         backend="consensus",
+        backend_allowlist=["claude", "codex", "gemini", "grok"],
         parallel=False,
     )
 
