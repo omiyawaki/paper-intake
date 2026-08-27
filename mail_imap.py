@@ -1,12 +1,16 @@
-"""iCloud IMAP client for paper_intake.
+"""iCloud / Gmail IMAP client for paper_intake.
 
-Bypasses Mail.app entirely: connects to imap.mail.me.com over TLS, searches
-for unread messages from Google Scholar Alerts, fetches the full RFC 822
-source, and moves handled messages to the iCloud 'Deleted Messages' folder.
+Bypasses Mail.app entirely: connects over TLS, searches for unread messages
+from Google Scholar Alerts, fetches the full RFC 822 source, and moves handled
+messages to the trash folder.
 
-Credentials: the app-specific password lives in the macOS Keychain under
-the `paper_intake.imap` service. See SETUP.md for one-time setup. The
-password is NEVER stored in this repo or in logs.
+Configuration is environment-driven with iCloud defaults for backward
+compatibility. Override via PAPER_INTAKE_IMAP_* env vars for Gmail or other
+IMAP servers. See SETUP.md for details.
+
+Credentials: the app-specific password is read from PAPER_INTAKE_IMAP_PASSWORD_FILE
+(first line of a 0600 file, Linux-friendly) or macOS Keychain. The password is
+NEVER stored in this repo or in logs.
 
 Design principles:
 - Connect on demand, close cleanly. Each scan opens a fresh connection.
@@ -29,27 +33,49 @@ from dataclasses import dataclass
 from email import policy
 from typing import Iterator, Optional
 
-IMAP_HOST = 'imap.mail.me.com'
-IMAP_PORT = 993
-IMAP_USER = 'omiyawaki@icloud.com'
-TRASH_FOLDER = 'Deleted Messages'  # iCloud's IMAP trash mailbox name
-# Folders to scan for Scholar alerts. Some alerts get filed to Junk by
-# iCloud's spam filter; we treat them the same as INBOX alerts.
-SCAN_FOLDERS = ('INBOX', 'Junk')
+# Configuration with environment variable overrides.
+# Defaults preserve existing iCloud setup when env vars are unset.
+IMAP_HOST = os.getenv('PAPER_INTAKE_IMAP_HOST', 'imap.mail.me.com')
+IMAP_PORT = int(os.getenv('PAPER_INTAKE_IMAP_PORT', '993'))
+IMAP_USER = os.getenv('PAPER_INTAKE_IMAP_USER', 'omiyawaki@icloud.com')
+TRASH_FOLDER = os.getenv('PAPER_INTAKE_IMAP_TRASH', 'Deleted Messages')
 
-KEYCHAIN_SERVICE = 'paper_intake.imap'
+# Folders to scan for Scholar alerts (comma-separated in env var).
+_folders_env = os.getenv('PAPER_INTAKE_IMAP_FOLDERS')
+SCAN_FOLDERS = tuple(_folders_env.split(',')) if _folders_env else ('INBOX', 'Junk')
+
+KEYCHAIN_SERVICE = os.getenv('PAPER_INTAKE_IMAP_KEYCHAIN_SERVICE', 'paper_intake.imap')
 SCHOLAR_SENDER = 'scholaralerts-noreply@google.com'
 
 
 # ---------- credentials ----------
 
 def _get_app_password() -> str:
-    """Fetch the app-specific password from the macOS Keychain.
+    """Fetch the app-specific password.
 
-    Stored with:
-      security add-generic-password -s paper_intake.imap \\
-          -a <apple-id> -w <16-char-app-password>
+    Priority:
+    1. If PAPER_INTAKE_IMAP_PASSWORD_FILE is set, read the first line
+       of that file (expected to be mode 0600).
+    2. Otherwise, use macOS Keychain lookup via `security`.
+
+    Password is NEVER logged or written to disk by this module.
     """
+    password_file = os.getenv('PAPER_INTAKE_IMAP_PASSWORD_FILE')
+    if password_file:
+        try:
+            with open(password_file, 'r') as f:
+                password = f.readline().strip()
+            if not password:
+                raise RuntimeError(
+                    f'Password file {password_file} is empty or unreadable.'
+                )
+            return password
+        except OSError as e:
+            raise RuntimeError(
+                f'Cannot read password file {password_file}: {e}'
+            ) from e
+    
+    # macOS Keychain fallback
     r = subprocess.run(
         ['security', 'find-generic-password',
          '-s', KEYCHAIN_SERVICE, '-a', IMAP_USER, '-w'],
@@ -68,8 +94,8 @@ def _get_app_password() -> str:
 
 @contextmanager
 def imap_connect() -> Iterator[imaplib.IMAP4_SSL]:
-    """Open an authenticated IMAP connection to iCloud. Caller is
-    responsible for selecting a mailbox."""
+    """Open an authenticated IMAP connection. Caller is responsible for
+    selecting a mailbox. Uses configured IMAP_HOST, IMAP_PORT, IMAP_USER."""
     pwd = _get_app_password()
     ctx = ssl.create_default_context()
     conn = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT, ssl_context=ctx)
@@ -145,10 +171,11 @@ def _quote_folder(name: str) -> str:
 def fetch_unread_scholar_alerts() -> list[ImapMessage]:
     """Return every Scholar alert currently in any scanned folder.
 
-    Scans both INBOX and Junk — iCloud's spam filter sometimes drops
-    Scholar alerts into Junk. The canonical 'unhandled' signal is
-    presence in one of these folders (handled messages get MOVE'd to
-    Deleted Messages by run_scan).
+    Scans all folders in SCAN_FOLDERS. For iCloud, this is INBOX and Junk
+    (iCloud's spam filter sometimes drops Scholar alerts into Junk). For Gmail,
+    this is typically INBOX and [Gmail]/Spam. The canonical 'unhandled' signal
+    is presence in one of these folders (handled messages get MOVE'd to
+    TRASH_FOLDER by run_scan).
 
     Each result carries source_folder so we can re-select the right
     mailbox before deleting.
@@ -248,7 +275,7 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument('--list', action='store_true',
-                   help='list unread Scholar alerts in iCloud INBOX')
+                   help='list unread Scholar alerts')
     g.add_argument('--dump-one', action='store_true',
                    help='print the RFC 822 source of the first unread alert')
     g.add_argument('--test-auth', action='store_true',

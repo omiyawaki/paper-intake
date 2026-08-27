@@ -128,7 +128,9 @@ the actual launchd context with:
 
 ## Scholar alerts: IMAP setup (one-time on home)
 
-Scholar alert intake polls iCloud directly via IMAP. Mail.app does not need to be open or even installed.
+Scholar alert intake polls directly via IMAP. Mail.app does not need to be open or even installed.
+
+### iCloud (default)
 
 1. Generate an app-specific password at <https://appleid.apple.com/account/manage> → Sign-In and Security → App-Specific Passwords. Label it `paper_intake`.
 2. Store it in the macOS Keychain:
@@ -141,7 +143,41 @@ Scholar alert intake polls iCloud directly via IMAP. Mail.app does not need to b
    paper-intake mail_imap.py --test-auth
    ```
 
-The launchd polling job runs `worker.py --scan` (via `custom_poller.py --tick`) every 5 minutes — same cadence as RSS. Scholar alerts arriving in iCloud are pulled, classified, and the glean pipeline runs. Successful messages are moved to the iCloud Deleted Messages folder; failures stay in INBOX for re-attempt on the next tick.
+### Gmail (environment-variable override)
+
+For Gmail (e.g., `contact.omiyawaki@gmail.com`):
+
+1. Generate a Gmail app password at <https://myaccount.google.com/apppasswords>. Label it `paper_intake`.
+
+2. On **macOS**, store in Keychain with the Gmail address:
+   ```bash
+   security add-generic-password -s "paper_intake.imap" \
+       -a "contact.omiyawaki@gmail.com" -w "XXXX-XXXX-XXXX-XXXX" -U
+   ```
+
+3. On **Linux**, write the app password to a 0600 file:
+   ```bash
+   echo 'XXXX-XXXX-XXXX-XXXX' > ~/.paper_intake_gmail_password
+   chmod 0600 ~/.paper_intake_gmail_password
+   ```
+
+4. Set environment variables in your shell profile or LaunchAgent plist:
+   ```bash
+   export PAPER_INTAKE_IMAP_HOST=imap.gmail.com
+   export PAPER_INTAKE_IMAP_PORT=993
+   export PAPER_INTAKE_IMAP_USER=contact.omiyawaki@gmail.com
+   export PAPER_INTAKE_IMAP_TRASH='[Gmail]/Trash'
+   export PAPER_INTAKE_IMAP_FOLDERS='INBOX,[Gmail]/Spam'
+   # Linux only:
+   export PAPER_INTAKE_IMAP_PASSWORD_FILE=~/.paper_intake_gmail_password
+   ```
+
+5. Verify auth:
+   ```bash
+   paper-intake mail_imap.py --test-auth
+   ```
+
+The launchd polling job runs `worker.py --scan` (via `custom_poller.py --tick`) every 5 minutes — same cadence as RSS. Scholar alerts arriving via IMAP are pulled, classified, and the glean pipeline runs. Successful messages are moved to the trash folder; failures stay in the scan folders for re-attempt on the next tick.
 
 ## Day-to-day use
 
