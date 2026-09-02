@@ -3,15 +3,16 @@
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.miyawaki.paper-intake-archive-worker</string>
+    <string>com.miyawaki.paper-intake-backlog-server</string>
 
-    <!-- Home archive lane: drains the local paper-intake archive queue via
-         Sci-Hub / LibGen / Anna's Archive. -->
+    <!-- Always-on backend HTTP server that renders the paper_intake PDF backlog.
+         Binds 0.0.0.0:8765 so the digest email's link works from any host
+         reachable to mini over Tailscale. Read-only; no auth. -->
 
     <key>ProgramArguments</key>
     <array>
         <string>/Users/miyawaki/Applications/ToolsPythonRunner.app/Contents/MacOS/ToolsPythonRunner</string>
-        <string>paper-archive</string>
+        <string>paper-backlog</string>
     </array>
 
     <key>RunAtLoad</key>
@@ -19,8 +20,9 @@
     <key>KeepAlive</key>
     <true/>
 
+    <!-- Backoff so we don't hot-loop if port 8765 is wedged. -->
     <key>ThrottleInterval</key>
-    <integer>30</integer>
+    <integer>10</integer>
 
     <key>EnvironmentVariables</key>
     <dict>
@@ -28,17 +30,15 @@
         <string>/opt/homebrew/bin:/Users/miyawaki/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
         <key>HOME</key>
         <string>/Users/miyawaki</string>
-        <key>PAPER_INTAKE_BACKEND_BASE</key>
-        <string>http://127.0.0.1:8765</string>
     </dict>
 
     <key>WorkingDirectory</key>
     <string>/Users/miyawaki/tools/paper_intake</string>
 
     <key>StandardOutPath</key>
-    <string>/Users/miyawaki/Library/Logs/paper-intake-archive-worker.stdout.log</string>
+    <string>/Users/miyawaki/Library/Logs/paper-intake-backlog-server.stdout.log</string>
     <key>StandardErrorPath</key>
-    <string>/Users/miyawaki/Library/Logs/paper-intake-archive-worker.stderr.log</string>
+    <string>/Users/miyawaki/Library/Logs/paper-intake-backlog-server.stderr.log</string>
 
     <key>LowPriorityIO</key>
     <true/>

@@ -1,7 +1,7 @@
 """Live mirror discovery for Sci-Hub, LibGen, and Anna's Archive.
 
 Campus networks blacklist these hosts; this module is intended for the
-home archive worker only. Resolvers consult meta trackers and fall back
+mini archive worker only. Resolvers consult meta trackers and fall back
 to static seed lists when trackers are unreachable.
 
 Sources:

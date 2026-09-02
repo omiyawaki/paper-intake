@@ -1,6 +1,6 @@
 """Archive PDF acquisition: Sci-Hub, LibGen, Anna's Archive.
 
-Runs on home only (campus blacklists these hosts). Callers pass a backlog
+Runs on mini only (campus blacklists these hosts). Callers pass a backlog
 entry (doi/title/year/form) and receive PDF bytes + a label describing
 which mirror succeeded.
 """

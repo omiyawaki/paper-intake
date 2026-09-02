@@ -3,12 +3,12 @@
 # Run from the repo root: ./install/install.sh
 #
 # Layout:
-#   install/                  home backend poller plist
-#   install/home/             remaining home backend plists
+#   install/                  mini backend poller plist
+#   install/mini/             remaining mini backend plists
 #   install/mb/               legacy local-frontend plists for mb only
 #   install/skills/add-paper/ Claude Code skill (cross-machine)
 #
-# Dispatch is by LocalHostName. home owns publisher, archive, queue, inbox,
+# Dispatch is by LocalHostName. mini owns publisher, archive, queue, inbox,
 # and digest roles. The retired work/mm branch only removes old jobs.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -60,7 +60,7 @@ for SKILL_BASE in "$HOME/.claude" "$HOME/.grok" "$HOME/.cursor"; do
     fi
 done
 
-if ! is_host_in "$HOST" home work mm mb; then
+if ! is_host_in "$HOST" mini work mm mb; then
     echo "Warning: host '$HOST' has no paper_intake LaunchAgent role."
     exit 0
 fi
@@ -72,7 +72,7 @@ if is_host_in "$HOST" work mm; then
     disable_label com.miyawaki.paper-intake-backlog-server
     disable_label com.miyawaki.paper-intake-frontend
     disable_label com.miyawaki.paper-intake-archive-worker
-    echo "work/mm: paper-intake backend migrated to home; stale jobs removed."
+    echo "work/mm: paper-intake backend migrated to mini; stale jobs removed."
     exit 0
 fi
 
@@ -90,15 +90,15 @@ if ! "$HOME/tools/bringup/bin/check-python-runtime-migration" --privacy-probe-on
 fi
 
 # 2) LaunchAgents by host role.
-if is_host_in "$HOST" home; then
-    # home owns every backend role. Its residential network can use the
+if is_host_in "$HOST" mini; then
+    # mini owns every backend role. Its residential network can use the
     # publisher/OA path and the archive lane.
     disable_label com.miyawaki.paper-intake-frontend
-    for f in "$HERE"/*.plist "$HERE/home"/*.plist; do
+    for f in "$HERE"/*.plist "$HERE/mini"/*.plist; do
         [ -e "$f" ] || continue
         install_plist "$f"
     done
-    echo "home: installed paper-intake backend and archive worker."
+    echo "mini: installed paper-intake backend and archive worker."
 elif is_host_in "$HOST" mb; then
     disable_label com.miyawaki.paper-intake-archive-worker
     for f in "$HERE/mb"/*.plist; do

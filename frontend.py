@@ -7,20 +7,20 @@ is the HTTP UI for everything that needs human judgment — the backlog,
 PDF uploads, "maybe" paper review, proposed author additions.
 
 Currently installed on mb only (the laptop where the user downloads
-PDFs). The home backend runs pdf_backlog_server.py at the same port.
+PDFs). The mini backend runs pdf_backlog_server.py at the same port.
 
-Why a separate UI on mb instead of just hitting the home server:
-  Uploading a 40 MB PDF over Tailscale from mb to home can take minutes
+Why a separate UI on mb instead of just hitting the mini server:
+  Uploading a 40 MB PDF over Tailscale from mb to mini can take minutes
   (the hosts are often on different networks; Tailscale's direct path
   still traverses the public internet with ~250 ms RTT). By routing
-  the file through iCloud Drive (write locally → sync → home's
+  the file through iCloud Drive (write locally → sync → mini's
   inbox_watcher attaches), both legs hit fast cloud endpoints —
   seconds instead of minutes.
 
 Responsibilities:
-  - GET  /             rendered backlog page; state fetched from home
+  - GET  /             rendered backlog page; state fetched from mini
   - GET  /health       local liveness + upstream status
-  - GET  /api/backlog  pass-through cache of home's /api/backlog
+  - GET  /api/backlog  pass-through cache of mini's /api/backlog
   - POST /attach       multipart file → atomic write into intake/
 
 No authentication; binds to 127.0.0.1 only.
@@ -49,12 +49,12 @@ MAX_UPLOAD_BYTES = 200 * 1024 * 1024   # 200 MB — local-save headroom
 INTAKE_DIR = Path.home() / 'Documents' / 'glean' / 'intake'
 LOG_PATH = Path.home() / 'Library' / 'Logs' / 'paper-intake-frontend.log'
 
-BACKEND_BASE = 'http://home.tail5169ee.ts.net:8765'
+BACKEND_BASE = 'http://mini.tail5169ee.ts.net:8765'
 BACKEND_API_URL = f'{BACKEND_BASE}/api/backlog'
 BACKEND_HEALTH_URL = f'{BACKEND_BASE}/health'
 BACKEND_FETCH_TIMEOUT_S = 4
 # worker.py --add can take a while (CrossRef + DOI resolution + PDF fetch).
-# Allow the home-side worker window plus a small proxy/client buffer.
+# Allow the mini-side worker window plus a small proxy/client buffer.
 BACKEND_REVIEW_ADD_TIMEOUT_S = 660
 
 _last_upstream: dict = {'fetched_at': 0.0, 'data': None, 'error': None}
@@ -75,7 +75,7 @@ def log(msg: str) -> None:
 # ---------- upstream state ----------
 
 def fetch_backlog() -> tuple[dict, str]:
-    """Pull backlog JSON from home. Returns (data, error_message).
+    """Pull backlog JSON from mini. Returns (data, error_message).
 
     On network failure or non-2xx, returns ({}, "<why>") so the UI can
     degrade gracefully — empty list + a banner.
@@ -92,7 +92,7 @@ def fetch_backlog() -> tuple[dict, str]:
 
 
 def fetch_review_queue() -> tuple[dict, str]:
-    """Pull the maybe-queue from home. Same shape as fetch_backlog."""
+    """Pull the maybe-queue from mini. Same shape as fetch_backlog."""
     try:
         with urllib.request.urlopen(
             f'{BACKEND_BASE}/api/review-queue', timeout=BACKEND_FETCH_TIMEOUT_S,
@@ -107,7 +107,7 @@ def fetch_review_queue() -> tuple[dict, str]:
 
 
 def fetch_author_proposals() -> tuple[dict, str]:
-    """Pull the author-proposal list from home."""
+    """Pull the author-proposal list from mini."""
     try:
         with urllib.request.urlopen(
             f'{BACKEND_BASE}/api/author-proposals', timeout=BACKEND_FETCH_TIMEOUT_S,
@@ -123,7 +123,7 @@ def fetch_author_proposals() -> tuple[dict, str]:
 
 # ---------- HTML ----------
 
-# Styling + JS duplicated from home's pdf_backlog_server.py so the two
+# Styling + JS duplicated from mini's pdf_backlog_server.py so the two
 # pages feel identical. If we ever factor them into a shared module,
 # both servers should import from it.
 THEME_CSS = """
@@ -561,7 +561,7 @@ DROP_JS = """
     };
     xhr.upload.onload = () => {
       setProgress(progressEl, 100,
-        'Saved locally — syncing to home via iCloud…', 'indeterminate');
+        'Saved locally — syncing to mini via iCloud…', 'indeterminate');
     };
     xhr.onload = () => {
       let j = {};
@@ -592,7 +592,7 @@ DROP_JS = """
     const baseline = parseInt(document.body.dataset.backlogCount || '0', 10);
     let lastPhase = 'syncing';
     setProgress(progressEl, 100,
-      'Saved locally — syncing to home via iCloud…', 'indeterminate');
+      'Saved locally — syncing to mini via iCloud…', 'indeterminate');
 
     const tick = async () => {
       let st = null;
@@ -603,7 +603,7 @@ DROP_JS = """
       } catch (_) { /* keep current phase, retry */ }
 
       if (st) {
-        // Terminal: home parked it in unmatched/. Stop polling, leave
+        // Terminal: mini parked it in unmatched/. Stop polling, leave
         // the message visible so the user can drop on a specific entry.
         if (st.in_backend_unmatched) {
           setProgress(progressEl, 100,
@@ -611,13 +611,13 @@ DROP_JS = """
             'specific entry below to force-attach.', 'err');
           return;
         }
-        // Backend processing: file is on home but not yet moved.
+        // Backend processing: file is on mini but not yet moved.
         if (st.in_backend_intake && lastPhase !== 'processing') {
           setProgress(progressEl, 100,
-            'Synced to home — extracting DOI + attaching…', 'indeterminate');
+            'Synced to mini — extracting DOI + attaching…', 'indeterminate');
           lastPhase = 'processing';
         }
-        // Terminal: file vanished from both mb and home intake. Use the
+        // Terminal: file vanished from both mb and mini intake. Use the
         // backlog count as the tiebreaker between "attached" and
         // "removed for some other reason."
         if (!st.in_mb_intake && !st.in_backend_intake && !st.in_backend_unmatched) {
@@ -635,7 +635,7 @@ DROP_JS = """
             return;
           }
           // File is gone but backlog didn't shrink. Likely a race —
-          // the watcher consumed the file but home has not yet propagated
+          // the watcher consumed the file but mini has not yet propagated
           // the JSON write iCloud-wise. Wait one more tick.
         }
       }
@@ -951,7 +951,7 @@ def render_page() -> str:
     banner = ''
     if err:
         banner = (
-            f'<div class="banner">Home backend unavailable — showing empty state. '
+            f'<div class="banner">Mini backend unavailable — showing empty state. '
             f'<span class="mono">{_esc(err)}</span></div>'
         )
     if rerr and not err:
@@ -1025,12 +1025,12 @@ def render_page() -> str:
             f'<div style="margin-top:6px;margin-bottom:6px;">{pill}'
             f'<span class="t-muted" style="margin-left:10px;">'
             f'paper(s) in glean that still need a PDF. Drop below — the file '
-            f'lands in iCloud and home auto-attaches within ~1 min.'
+            f'lands in iCloud and mini auto-attaches within ~1 min.'
             f'</span></div>'
         )
         global_zone = (
             '<div id="drop-global" class="dropzone">'
-            'Drop a PDF here. Local save is instant; iCloud handles the hop to home.'
+            'Drop a PDF here. Local save is instant; iCloud handles the hop to mini.'
             '</div>'
         )
         entries_html = ''.join(_entry_html(e) for e in entries)
@@ -1058,12 +1058,12 @@ def render_page() -> str:
 <div class="wrap">
   <h1 class="t-default">paper_intake — PDF backlog</h1>
   <div class="t-muted" style="font-size:12px;">
-    Host {_esc(host)} · rendered {_esc(now)} · state mirrored from home
+    Host {_esc(host)} · rendered {_esc(now)} · state mirrored from mini
   </div>
   {body_inner}
   <div class="t-muted" style="margin-top:40px;font-size:11px;">
     Uploads land in <span class="mono">~/Documents/glean/intake/</span> on mb;
-    iCloud syncs to home; inbox watcher attaches + removes. Non-matching PDFs
+    iCloud syncs to mini; inbox watcher attaches + removes. Non-matching PDFs
     get parked in <span class="mono">intake/unmatched/</span>.
   </div>
 </div>
@@ -1271,7 +1271,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._json(502, {'ok': False, 'error': err})
             self._json(200, d)
         elif self.path.startswith('/api/intake-status'):
-            # Combine local intake state with home's intake, unmatched, and
+            # Combine local intake state with mini's intake, unmatched, and
             # backlog state.
             from urllib.parse import urlparse as _urlparse, parse_qs as _qs
             qs = _qs(_urlparse(self.path).query)
@@ -1287,7 +1287,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 ) as r:
                     backend = json.loads(r.read().decode('utf-8'))
             except Exception as e:
-                backend = {'error': f'home unreachable: {e}'}
+                backend = {'error': f'mini unreachable: {e}'}
             self._json(200, {
                 'filename': fn,
                 'in_mb_intake': in_mb_intake,
@@ -1304,7 +1304,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         cached = _cached_operation_response(self.headers.get(OPERATION_ID_HEADER))
         if cached is not None:
             return self._json(cached[0], cached[1])
-        # Proxy review-queue + author actions to home. The Add path may
+        # Proxy review-queue + author actions to mini. The Add path may
         # take tens of seconds (CrossRef + PDF fetch); the others are
         # instant. One unified proxy block handles all four.
         if self.path in ('/api/review/add', '/api/review/skip',
@@ -1384,7 +1384,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json(500, {'ok': False, 'error': 'write_failed', 'detail': str(e)})
 
         # Per-entry drop sends a citekey hint. Stash it in a sidecar so
-        # home's watcher knows to skip DOI extraction and force-attach to
+        # mini's watcher knows to skip DOI extraction and force-attach to
         # the user-chosen record. Write the sidecar BEFORE the PDF so
         # the watcher always sees both at once (filename ordering
         # ensures the .citekey lands in the same iCloud sync window).
