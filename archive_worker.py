@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Home-side worker: drain the local archive PDF queue via Sci-Hub/LibGen/AA.
+"""Mini-side worker: drain the local archive PDF queue via Sci-Hub/LibGen/AA.
 
-Campus blacklists shadow-library hosts; this process must run on home
-(personal network). It polls the home backend, fetches one entry per tick,
+Campus blacklists shadow-library hosts; this process must run on mini
+(personal network). It polls the mini backend, fetches one entry per tick,
 POSTs the PDF to the local /attach endpoint, and reports attempts.
 
 Usage:
@@ -33,7 +33,7 @@ BACKEND_BASE = os.environ.get(
 ).rstrip("/")
 
 TICK_S = int(os.environ.get("PAPER_INTAKE_ARCHIVE_TICK_S", "60"))
-ALLOWED_HOSTS = {"home"}
+ALLOWED_HOSTS = {"mini"}
 
 
 def _hostname() -> str:
@@ -50,7 +50,7 @@ def _hostname() -> str:
     return socket.gethostname().split(".")[0].lower()
 
 
-def _assert_home_host() -> None:
+def _assert_mini_host() -> None:
     if os.environ.get("PAPER_INTAKE_ARCHIVE_ALLOW_ANY_HOST"):
         return
     host = _hostname()
@@ -264,7 +264,7 @@ def process_entry(entry: dict, *, dry_run: bool = False) -> str:
 
 
 def run_loop(*, once: bool = False, dry_run: bool = False) -> int:
-    _assert_home_host()
+    _assert_mini_host()
     print(
         f"[archive] worker start host={_hostname()} backend={BACKEND_BASE} "
         f"once={once} dry_run={dry_run}",

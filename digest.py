@@ -32,11 +32,11 @@ import digest_state
 import pdf_backlog
 import retry_queue
 
-# Digest emails may be read on any machine, so link to home's Tailnet
+# Digest emails may be read on any machine, so link to mini's Tailnet
 # address rather than the colocated loopback endpoint.
 BACKLOG_URL = os.environ.get(
     'PAPER_INTAKE_BACKLOG_URL',
-    'http://home.tail5169ee.ts.net:8765/',
+    'http://mini.tail5169ee.ts.net:8765/',
 )
 
 MAIL_TO = 'omiyawaki@icloud.com'

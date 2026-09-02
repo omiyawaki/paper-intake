@@ -1,11 +1,11 @@
 #!/bin/bash
-# Deploy paper_intake source to the canonical backend host (home).
+# Deploy paper_intake source to the canonical backend host (mini).
 # Only syncs code + config. Never touches runtime state, logs, or lock files.
 #
-# The home backend owns publisher, archive, queue, and digest roles.
+# The mini backend owns publisher, archive, queue, and digest roles.
 set -e
 
-DEST="home.tail5169ee.ts.net:tools/paper_intake/"
+DEST="mini.tail5169ee.ts.net:tools/paper_intake/"
 SRC="$(dirname "$0")/"
 
 rsync -av \

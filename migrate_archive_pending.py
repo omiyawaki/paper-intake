@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """One-shot: route age-eligible backlog entries to archive_pending.
 
-Run on home after deploying the archive handoff code so the existing
-publisher-failed pile is drained by home without waiting for another
+Run on mini after deploying the archive handoff code so the existing
+publisher-failed pile is drained by mini without waiting for another
 Chromium miss.
 
   paper-intake migrate_archive_pending.py

@@ -2,9 +2,9 @@
 """HTTP server that renders the paper_intake PDF backlog and accepts
 drag-and-drop uploads to attach PDFs.
 
-Runs as a KeepAlive LaunchAgent on home. Binds 0.0.0.0:8765 so the email
+Runs as a KeepAlive LaunchAgent on mini. Binds 0.0.0.0:8765 so the email
 link works from any host reachable over Tailscale. Also exposes
-/api/archive-queue for the home archive worker (Sci-Hub/LibGen/AA).
+/api/archive-queue for the mini archive worker (Sci-Hub/LibGen/AA).
 
 Routes:
   GET  /             — rendered HTML list + drop zones
@@ -16,7 +16,7 @@ Routes:
                        backlog, attach if matched.
 
 Security posture: read-only listing + upload endpoint. No auth. Binds
-to all interfaces, but home is reachable only through the user's LAN and
+to all interfaces, but mini is reachable only through the user's LAN and
 Tailnet, and the backlog JSON has no secrets. Uploads are capped at 200 MB and must
 pass a %PDF- magic-byte check before we'll run them through pdftotext
 or glean.
@@ -824,7 +824,7 @@ def _start_state_watcher(on_state_change=None) -> None:
 # The backlog is supposed to drain itself: records synthesized from the
 # glean index and durable entries in pdf_backlog.json both get a chance
 # at automated Version-of-Record PDF fetches. That work belongs on the
-# always-on home backend, not on whichever Mac happens to have the
+# always-on mini backend, not on whichever Mac happens to have the
 # Glean app open. The loop below polls the backlog every
 # BACKFILL_TICK_S, picks up any DOI-bearing entry that hasn't been
 # retried in the last BACKFILL_RETRY_S seconds, and runs
@@ -1753,7 +1753,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json(200, {'ok': True, 'author': author,
                                     'newly_dismissed': ok})
         if self.path == '/api/archive-attempt':
-            # Home archive worker reports a try. JSON body preferred;
+            # Mini archive worker reports a try. JSON body preferred;
             # form-encoded also accepted for simple curl debugging.
             ctype = (self.headers.get('Content-Type') or '').lower()
             length = int(self.headers.get('Content-Length') or 0)

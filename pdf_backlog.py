@@ -8,13 +8,13 @@ against glean on every digest run, so manually-attached PDFs drop off
 the list.
 
 Older papers (publication year ≤ current_year − 1) that miss the
-publisher fetch are routed to archive_pending so the home archive worker
+publisher fetch are routed to archive_pending so the mini archive worker
 can try Sci-Hub / LibGen / Anna's Archive.
 
 Surfaced via:
   - a count + link in the daily digest email
   - an HTTP page rendered by pdf_backlog_server.py
-  - GET /api/archive-queue for the home archive worker
+  - GET /api/archive-queue for the mini archive worker
 """
 from __future__ import annotations
 
@@ -48,7 +48,7 @@ ATTACHMENT_FILE_MISSING = 'attachment_file_missing'
 ARCHIVE_PENDING = 'archive_pending'
 ARCHIVE_FETCH_FAILED = 'archive_fetch_failed'
 
-# Archive retry cooldown after a full home-side attempt (seconds).
+# Archive retry cooldown after a full mini-side attempt (seconds).
 ARCHIVE_RETRY_S = 6 * 60 * 60
 
 FORM_ARTICLE = 'article'
@@ -90,7 +90,7 @@ def add(doi: str, *, title: str = '', citekey: str = '',
     overwriting it.
 
     When route_archive is True (default), age-eligible publisher misses
-    are immediately marked archive_pending for the home archive worker.
+    are immediately marked archive_pending for the mini archive worker.
     """
     if not doi and not citekey:
         return
@@ -495,7 +495,7 @@ def reconcile() -> int:
     return removed
 
 
-# ---------- archive routing (home Sci-Hub / LibGen / Anna's Archive) ----------
+# ---------- archive routing (mini Sci-Hub / LibGen / Anna's Archive) ----------
 
 
 def _citekey_year(citekey: str) -> Optional[int]:
@@ -748,10 +748,10 @@ def maybe_route_to_archive(
     record_type: str = '',
     isbn: str = '',
 ) -> str:
-    """After a publisher miss, optionally hand off to the home archive queue.
+    """After a publisher miss, optionally hand off to the mini archive queue.
 
     Returns 'archive_pending' when routed, else 'publisher_failed'.
-    Does not clear existing archive_state=failed (home reports that).
+    Does not clear existing archive_state=failed (mini reports that).
     """
     _ = tried  # history already merged by add() when called from there
     resolved_year = resolve_year(year=year, citekey=citekey, doi=doi)
@@ -786,7 +786,7 @@ def record_archive_attempt(
     tried_labels: Optional[list] = None,
     error: str = '',
 ) -> bool:
-    """Update archive_* fields after a home worker attempt.
+    """Update archive_* fields after a mini worker attempt.
 
     On ok=True the attach path usually already remove()d the entry; this
     is a no-op if the key is gone. On failure, sets archive_state=failed
@@ -819,7 +819,7 @@ def record_archive_attempt(
 def _archive_due(entry: dict, *, now: Optional[float] = None) -> bool:
     state = entry.get('archive_state') or ''
     if state == 'pending':
-        # Fresh handoffs are immediately due for the home worker.
+        # Fresh handoffs are immediately due for the mini worker.
         return True
     if state == 'failed':
         last = entry.get('archive_last_attempt_at') or ''
@@ -835,7 +835,7 @@ def _archive_due(entry: dict, *, now: Optional[float] = None) -> bool:
 
 
 def list_archive_queue(*, now: Optional[float] = None) -> list[dict]:
-    """Entries the home archive worker should attempt (due + age-eligible)."""
+    """Entries the mini archive worker should attempt (due + age-eligible)."""
     out: list[dict] = []
     for entry in _load().values():
         if not entry.get('archive_state'):
@@ -862,7 +862,7 @@ def list_archive_queue(*, now: Optional[float] = None) -> list[dict]:
 def migrate_age_eligible_to_archive() -> int:
     """One-shot: mark stored publisher-failed entries archive_pending.
 
-    Used after deploy so the existing backlog drains via home without
+    Used after deploy so the existing backlog drains via mini without
     waiting for another publisher miss. Returns number newly routed.
     """
     data = _load()
