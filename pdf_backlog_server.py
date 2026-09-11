@@ -14,6 +14,10 @@ Routes:
                        If citekey present: force-attach to that entry.
                        Else: extract DOI from first pages, match against
                        backlog, attach if matched.
+  POST /api/library/delete — form: citekey=<required>, doi=<optional>,
+                             title=<optional>. Runs `glean rm`, drops the
+                             matching pdf_backlog entry, and logs a skip
+                             decision when a DOI is present.
 
 Security posture: read-only listing + upload endpoint. No auth. Binds
 to all interfaces, but mini is reachable only through the user's LAN and
@@ -48,7 +52,7 @@ import pdf_backlog
 import review_queue
 import decisions as decisions_log
 import author_proposals
-from glean_backend import GLEAN_RUNNER, glean_subprocess_env
+from glean_backend import GLEAN_LIBRARY, GLEAN_RUNNER, glean_delete, glean_subprocess_env
 
 WORKER_PY = str(Path(__file__).parent / 'worker.py')
 REVIEW_ADD_WORKER_TIMEOUT_S = 600
@@ -1714,6 +1718,62 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._log_review_action_result('/api/review/skip', body)
         return body
 
+    def _library_action_delete(self, citekey: str, doi: str = '',
+                               title: str = '') -> dict:
+        citekey = (citekey or '').strip()
+        doi = (doi or '').strip()
+        title = (title or '').strip()
+        if not citekey:
+            return {'ok': False, 'error': 'missing citekey'}
+
+        existed = (GLEAN_LIBRARY / 'records' / f'{citekey}.yaml').is_file()
+        try:
+            deleted = bool(glean_delete(citekey))
+        except Exception as e:
+            return {
+                'ok': False,
+                'error': 'delete failed',
+                'detail': str(e),
+                'citekey': citekey,
+            }
+        if existed and not deleted:
+            return {
+                'ok': False,
+                'error': 'delete failed',
+                'citekey': citekey,
+            }
+
+        removed_backlog = False
+        if doi and pdf_backlog.remove(doi):
+            removed_backlog = True
+        if pdf_backlog.remove(citekey):
+            removed_backlog = True
+
+        decision_logged = False
+        if doi:
+            try:
+                decisions_log.log_decision(
+                    doi=doi,
+                    user_decision='skip',
+                    title=title,
+                    filter_decision='',
+                    filter_reason='',
+                    source='webui-delete',
+                )
+                decision_logged = True
+            except Exception as e:
+                self._log_event(f'decision log failed for {doi}: {e}')
+
+        return {
+            'ok': True,
+            'citekey': citekey,
+            'doi': doi,
+            'removed_from_library': deleted,
+            'removed_from_backlog': removed_backlog,
+            'decision_logged': decision_logged,
+            'status': 'removed' if deleted else 'already_removed',
+        }
+
     def do_POST(self):
         cached = _cached_operation_response(self.headers.get(OPERATION_ID_HEADER))
         if cached is not None:
@@ -1729,6 +1789,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             form = self._read_body_form()
             body = self._review_action_skip(form.get('doi', ''))
             return self._json(200 if body.get('ok') else 409, body)
+        if self.path == '/api/library/delete':
+            form = self._read_body_form()
+            body = self._library_action_delete(
+                form.get('citekey', ''),
+                doi=form.get('doi', ''),
+                title=form.get('title', ''),
+            )
+            if not body.get('ok'):
+                status = 400 if body.get('error') == 'missing citekey' else 500
+                return self._json(status, body)
+            return self._json(200, body)
         if self.path == '/api/author/follow':
             form = self._read_body_form()
             author = form.get('author', '').strip()
