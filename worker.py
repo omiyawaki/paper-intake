@@ -587,9 +587,9 @@ def _check_supersession(new_pid: str, new_doi: str,
 def run_add(identifier: str, dry_run: bool):
     """Add a single paper given an identifier (DOI, arXiv ID, or URL).
 
-    Goes through the same pipeline as the email-triggered flow:
-      classify -> dedup -> quick_add -> field cleanup -> PDF fetch ->
-      supersession check -> bibmatch sync -> inventory regen.
+    The identifier is normalized to a DOI before any landing-page lookup.
+    Dedup, quick_add, field cleanup, PDF fetch, and supersession then run
+    on that DOI. The landing URL is kept only so PDF fetch can find the file.
     """
     doi = normalize_identifier(identifier)
     if not doi:
@@ -639,12 +639,9 @@ def run_add(identifier: str, dry_run: bool):
         _report([outcome])
         return
 
-    # Build a synthetic Paper. publisher_url is the doi.org redirect, which
-    # routes the PDF candidate chain through doi-prefix-based patterns
-    # (arxiv, Wiley, PNAS, Nature, egusphere, etc.). For AMS DOIs we first
-    # try to resolve the canonical .xml landing URL via redirect-following
-    # so the .xml -> .pdf swap path in build_candidates triggers; on
-    # failure we fall back to https://doi.org/<DOI>.
+    # The landing URL is for PDF fetch only. Legacy AMS links include an
+    # explicit :443 and a SICI slug that publishers.json cannot turn back
+    # into a DOI, so do not re-resolve a DOI Crossref already confirmed.
     publisher_url = resolve_ams_landing_url(doi) or f'https://doi.org/{doi}'
     paper = Paper(
         title=meta['title'],
@@ -659,7 +656,8 @@ def run_add(identifier: str, dry_run: bool):
     try:
         outcome = EmailOutcome(message_id=None, eml_path='<cli add>',
                                subject=f'CLI add {identifier}')
-        po = _process_paper(paper, added_dois, dry_run, fetcher)
+        po = _process_verified_paper(
+            paper, doi, 'identifier', added_dois, dry_run, fetcher)
         outcome.paper_outcomes.append(po)
     finally:
         if fetcher:

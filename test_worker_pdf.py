@@ -303,3 +303,50 @@ def test_process_verified_paper_manual_add_still_fetches(monkeypatch):
     assert outcome.status == "added"
     assert outcome.pdf_filename == "Smith.pdf"
     assert outcome.pdf_tried == ["publisher"]
+
+
+def test_run_add_keeps_known_doi_when_landing_url_is_unparsed(monkeypatch):
+    """Legacy AMS landing URLs carry :443 and a SICI slug. The DOI is already
+    known from the identifier, so the add must not re-parse that URL."""
+    seen = {}
+    landing = (
+        "https://journals.ametsoc.org:443/view/journals/mwre/94/9/"
+        "1520-0493_1966_094_0543_napcot_2_3_co_2.xml"
+    )
+
+    monkeypatch.setattr(worker, "normalize_identifier", lambda _s: "10.1175/legacy")
+    monkeypatch.setattr(
+        worker,
+        "crossref_metadata",
+        lambda _doi: {"title": "Legacy paper", "authors": "Namias, Jerome"},
+    )
+    monkeypatch.setattr(worker, "resolve_ams_landing_url", lambda _doi: landing)
+    monkeypatch.setattr(worker, "log", lambda *_a, **_k: None)
+    monkeypatch.setattr(worker, "_emit_digest_events", lambda *_a, **_k: None)
+    monkeypatch.setattr(worker, "_maybe_regen_inventory", lambda *_a, **_k: None)
+    monkeypatch.setattr(worker, "_report", lambda *_a, **_k: None)
+
+    def fail_resolve(_paper):
+        raise AssertionError("landing URL must not be re-resolved")
+
+    monkeypatch.setattr(worker, "resolve_doi", fail_resolve)
+
+    def fake_verified(paper, doi, method, added, dry_run, fetcher, manual_meta=None):
+        seen["doi"] = doi
+        seen["method"] = method
+        seen["url"] = paper.publisher_url
+        seen["added"] = added
+        seen["dry_run"] = dry_run
+        return worker.PaperOutcome(paper, "added", doi=doi, method=method)
+
+    monkeypatch.setattr(worker, "_process_verified_paper", fake_verified)
+
+    worker.run_add("10.1175/legacy", dry_run=True)
+
+    assert seen == {
+        "doi": "10.1175/legacy",
+        "method": "identifier",
+        "url": landing,
+        "added": set(),
+        "dry_run": True,
+    }

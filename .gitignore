@@ -25,6 +25,7 @@ fixtures/*
 
 # macOS / Python noise
 .DS_Store
+.agents/
 __pycache__/
 *.pyc
 *.pyo
