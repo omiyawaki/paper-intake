@@ -67,7 +67,8 @@ def companion_paper_guard(title_a: str, title_b: str) -> bool:
 
 _REPLY_RE = re.compile(
     r'^\s*(?:erratum|corrigendum|reply\s+to|comment\s+on|response\s+to|'
-    r'author\s+correction|publisher\s+correction|retraction(?:\s+(?:notice|of))?)\b',
+    r'updates?\s+to|author\s+correction|publisher\s+correction|'
+    r'retraction(?:\s+(?:notice|of))?)\b',
     re.IGNORECASE,
 )
 
