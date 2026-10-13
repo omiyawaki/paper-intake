@@ -769,15 +769,37 @@ def _sse_broadcast(event: str) -> None:
                 pass
 
 
+def library_changed_paths(index_path: Path | None = None) -> list[Path]:
+    """Files whose mtime means the library list may have a new row.
+
+    ``glean add`` commits into ``index.sqlite-wal``. The main database
+    file often keeps its old mtime until a checkpoint, which is why a
+    watcher that only stats ``index.sqlite`` misses the add.
+    """
+    configured = index_path
+    if configured is None and os.environ.get('GLEAN_INDEX'):
+        configured = Path(os.environ['GLEAN_INDEX'])
+    candidates = [
+        Path.home() / 'Library' / 'Caches' / 'glean' / 'index.sqlite',
+    ]
+    if configured is not None:
+        candidates.append(configured)
+    paths: list[Path] = []
+    for candidate in candidates:
+        for path in (candidate, Path(str(candidate) + '-wal')):
+            if path not in paths:
+                paths.append(path)
+    return paths
+
+
 def _start_state_watcher(on_state_change=None) -> None:
     """Spawn a daemon thread that polls mtimes of the files driving the
     UI and broadcasts a typed event whenever any of them ticks.
 
     Paths are partitioned into 'intake-changed' (state files mutated by
-    paper_intake itself) and 'library-changed' (glean's SQLite index,
-    which ticks whenever YAML records are added, modified, or removed).
-    The Mac client refreshes only the relevant store on each event,
-    avoiding a 1.5MB library refetch on every backlog tick."""
+    paper_intake itself) and 'library-changed' (glean's SQLite index
+    and its WAL). The Mac client refreshes only the relevant store on
+    each event, avoiding a library refetch on every backlog tick."""
     buckets: dict[str, list[Path]] = {
         'intake-changed': [
             pdf_backlog.BACKLOG_PATH,
@@ -785,9 +807,7 @@ def _start_state_watcher(on_state_change=None) -> None:
             Path(__file__).parent / 'decisions.jsonl',
             Path(__file__).parent / 'author_proposals.json',
         ],
-        'library-changed': [
-            Path.home() / 'Library' / 'Caches' / 'glean' / 'index.sqlite',
-        ],
+        'library-changed': library_changed_paths(),
     }
     last: dict[Path, float] = {}
 
@@ -1673,6 +1693,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 'rc': r.returncode,
                 'detail': (r.stderr or r.stdout).strip()[:600],
             }
+        # The worker has committed the record. Tell clients now. The
+        # index watcher also notices the WAL, but a checkpoint can lag
+        # minutes behind the commit, and the Mac only reloads on this
+        # event.
+        _sse_broadcast('library-changed')
         if entry:
             try:
                 removal = review_queue.remove_by_doi(doi)

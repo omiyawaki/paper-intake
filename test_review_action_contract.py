@@ -84,7 +84,9 @@ def test_review_add_allows_direct_add_when_queue_entry_is_not_required(monkeypat
         def fake_run(*args, **kwargs):
             return CompletedProcess(args=args[0], returncode=0, stdout="added", stderr="")
 
+        events = []
         monkeypatch.setattr(pdf_backlog_server.subprocess, "run", fake_run)
+        monkeypatch.setattr(pdf_backlog_server, "_sse_broadcast", events.append)
         try:
             body = _handler()._review_action_add(
                 "10.1/DIRECT",
@@ -95,6 +97,7 @@ def test_review_add_allows_direct_add_when_queue_entry_is_not_required(monkeypat
             assert body["review_status"] == "not_queued_added"
             assert body["removed_from_queue"] is False
             assert body["decision_logged"] is False
+            assert events == ["library-changed"]
         finally:
             review_queue.QUEUE_PATH = old_queue_path
             decisions.DECISIONS_PATH = old_decisions_path
