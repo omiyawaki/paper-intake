@@ -197,6 +197,11 @@ news articles, explainers, opinion/editorial pieces, press releases, popular- \
 science or magazine writeups, interviews, and blog posts. This library is for \
 primary research and scholarly work only; a climate explainer in an outlet \
 like The Conversation, even by an admired author, is a skip.
+- An arXiv preprint is judged on the work. Do not skip it for having no \
+journal version. In machine learning and computer science the arXiv \
+posting is often the version that is read and cited, the same way an IEEE, \
+ACM, or other allowed conference article is. EGUsphere, ESS Open Archive, \
+and Research Square are not this exception.
 - save: Clear fit. Core topic; OR strong adjacent topic + theory hook; OR by \
 one of the inspiring authors in a relevant area; OR papers that advance \
 understanding/theory in any of his core or strong-adjacent areas.

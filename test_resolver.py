@@ -106,6 +106,61 @@ def test_climate_meeting_proceedings_stay_skipped_even_if_the_title_says_ieee():
         "conference/proceedings work type: proceedings-article"
     )
     assert resolver.blacklisted_work_type_reason({
+        "type": "proceedings-article",
+        "title": "We compared this with an arXiv preprint",
+        "journal": "104th American Meteorological Society Annual Meeting",
+    }) == "conference/proceedings work type: proceedings-article"
+
+
+def test_arxiv_proceedings_record_is_not_work_type_skipped():
+    assert resolver.blacklisted_work_type_reason({
+        "type": "proceedings-article",
+        "title": "A method",
+        "journal": "arXiv",
+        "doi": "10.48550/arXiv.2401.00001",
+    }) is None
+
+
+def test_arxiv_metadata_parses_atom_and_crossref_falls_back(monkeypatch):
+    atom = b"""<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">
+  <entry>
+    <title>  A learning   method </title>
+    <published>2024-03-15T00:00:00Z</published>
+    <summary> The abstract. </summary>
+    <author><name>Ada Lovelace</name></author>
+    <author><name>Alan Turing</name></author>
+    <arxiv:primary_category term="cs.LG"/>
+  </entry>
+</feed>
+"""
+
+    class Response:
+        def read(self):
+            return atom
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(resolver.urllib.request, "urlopen", lambda *a, **k: Response())
+
+    meta = resolver.arxiv_metadata("2401.00001")
+
+    assert meta["title"] == "A learning method"
+    assert meta["authors"] == "Lovelace, Ada\nTuring, Alan"
+    assert meta["journal"] == "arXiv (cs.LG)"
+    assert meta["year"] == "2024"
+    assert meta["published_at"] == "2024-03-15"
+    assert meta["type"] == "posted-content"
+
+    monkeypatch.setattr(resolver, "_crossref_work_metadata", lambda *a, **k: None)
+    fallen_back = resolver.crossref_metadata("10.48550/arXiv.2401.00001v2")
+    assert fallen_back["title"] == "A learning method"
+    assert resolver._arxiv_id_from_doi("10.48550/arXiv.2401.00001v2") == "2401.00001"
+    assert resolver.blacklisted_work_type_reason({
         "type": "proceedings-series",
         "doi": "10.1109/IGARSS.series",
         "publisher": "IEEE",

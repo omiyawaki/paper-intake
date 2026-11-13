@@ -8,6 +8,12 @@ The relevance filter combines this with `interests.md`:
 
 A non-theory paper in a core topic is still a save. A theory paper that perfectly matches the philosophical preferences below but is on a topic you don't work in is still a skip. These preferences are tiebreakers and intensifiers, not filters.
 
+## arXiv
+
+An arXiv preprint is part of the literature to consider, especially in machine learning, computer science, and methods. Judge it on the work. Do not skip it because it has no journal version.
+
+Weather and climate server preprints are a different case. EGUsphere, ESS Open Archive, and Research Square are not a substitute for the journal article. A conference abstract from an atmospheric or climate meeting is still a skip.
+
 ## Paper type / style I value most
 
 I most admire **theory** and papers that **advance understanding** — not papers that just report raw findings without deep explanation. The bar is conceptual clarity and mechanistic insight, not data novelty. This doesn't mean every paper I save has to be theory — many phenomenology papers in my core topics are still relevant — it means theory papers in core topics should be considered especially strong matches.

@@ -23,6 +23,7 @@ import os
 import re
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from email import policy
@@ -209,13 +210,14 @@ _ARCHIVAL_PROCEEDINGS_DOI_PREFIXES = (
     '10.1609/',   # AAAI
     '10.18653/',  # ACL
     '10.24963/',  # IJCAI
+    '10.48550/arxiv.',  # arXiv. In CS and ML this is often the cited version.
 )
 # Matched against the venue (container, journal, publisher), never the
 # article title. A title that merely mentions IEEE must not rescue an
 # AMS or EGU abstract.
 _ARCHIVAL_PROCEEDINGS_VENUE_RE = re.compile(
     r'\b(?:ieee|acm|aaai|ijcai|neurips|nips|icml|iclr|cvpr|iccv|eccv|'
-    r'emnlp|naacl|pmlr|kdd)\b|'
+    r'emnlp|naacl|pmlr|kdd|arxiv)\b|'
     r'association for computing machinery|'
     r'association for computational linguistics|'
     r'association for the advancement of artificial intelligence|'
@@ -246,8 +248,9 @@ def archival_proceedings_venue(metadata_or_type) -> bool:
     """True when a proceedings article is the archival version in that field.
 
     Computer science, IEEE, and machine-learning venues publish the paper
-    in the proceedings. Atmospheric and climate meetings usually publish
-    the paper later in a journal, so those abstracts stay blocked.
+    in the proceedings or on arXiv. Atmospheric and climate meetings
+    usually publish the paper later in a journal, so those abstracts stay
+    blocked. EGUsphere and ESS Open Archive are not this exception.
     """
     doi = _metadata_text(metadata_or_type, 'doi').strip().lower()
     for prefix in ('https://doi.org/', 'http://doi.org/', 'doi:'):
@@ -270,8 +273,9 @@ def blacklisted_work_type_reason(metadata_or_type) -> Optional[str]:
     scholarly material. Book reviews are skipped. Weather and climate
     conference proceedings are skipped because the meeting abstract is not
     the paper. A proceedings article from an archival CS, IEEE, or machine
-    learning venue is not skipped here; the relevance filter still decides
-    whether it belongs in the library. An explicit ``worker.py --add`` does
+    learning venue, including arXiv, is not skipped here; the relevance
+    filter still decides whether it belongs in the library. An explicit
+    ``worker.py --add`` does
     not use this filter, because the user asked for that record.
     """
     title = ''
@@ -543,14 +547,100 @@ def _crossref_publication_date(message: dict) -> Optional[str]:
     return None
 
 
-def crossref_metadata(doi: str, timeout: float = 10.0) -> Optional[dict]:
-    """Fetch title + authors + journal + abstract for a DOI from CrossRef.
+def _arxiv_id_from_doi(doi: str) -> Optional[str]:
+    """Return the arXiv id inside a 10.48550 DOI, without a version suffix."""
+    match = re.search(r'10\.48550/arxiv\.([^\s?#]+)', (doi or '').strip(), re.I)
+    if not match:
+        return None
+    ident = match.group(1).strip('/')
+    ident = re.sub(r'v\d+$', '', ident, flags=re.I)
+    return ident or None
 
-    Returns dict with keys: title, authors, journal, abstract, year,
-    published_at, and type.
-    None on failure. Abstract may be empty if CrossRef has no abstract for
-    the DOI (common for older or non-Crossref-deposited papers).
+
+def _arxiv_author_line(name: str) -> str:
+    """Turn an arXiv display name into the 'Family, Given' line glean expects."""
+    name = re.sub(r'\s+', ' ', (name or '').strip())
+    if not name:
+        return ''
+    if ',' in name:
+        return name
+    bits = name.split(' ')
+    if len(bits) == 1:
+        return bits[0]
+    return f'{bits[-1]}, {" ".join(bits[:-1])}'
+
+
+def arxiv_metadata(arxiv_id: str, timeout: float = 10.0) -> Optional[dict]:
+    """Fetch one arXiv record. Same dict shape as ``crossref_metadata``."""
+    query = urllib.parse.urlencode({'id_list': arxiv_id})
+    url = f'https://export.arxiv.org/api/query?{query}'
+    try:
+        req = urllib.request.Request(url, headers={
+            'User-Agent': 'paper-intake/0.1 (mailto:omiyawaki@icloud.com)'
+        })
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            payload = response.read()
+    except Exception:
+        return None
+    try:
+        root = ET.fromstring(payload)
+    except ET.ParseError:
+        return None
+    atom = '{http://www.w3.org/2005/Atom}'
+    arxiv_ns = '{http://arxiv.org/schemas/atom}'
+    entry = root.find(f'{atom}entry')
+    if entry is None:
+        return None
+    title = re.sub(r'\s+', ' ', (entry.findtext(f'{atom}title') or '')).strip()
+    if not title:
+        return None
+    authors = []
+    for author in entry.findall(f'{atom}author'):
+        line = _arxiv_author_line(author.findtext(f'{atom}name') or '')
+        if line:
+            authors.append(line)
+    if not authors:
+        return None
+    abstract = re.sub(r'\s+', ' ', (entry.findtext(f'{atom}summary') or '')).strip()
+    published = (entry.findtext(f'{atom}published') or '').strip()
+    year = published[:4] if len(published) >= 4 and published[:4].isdigit() else ''
+    published_at = published[:10] if len(published) >= 10 and published[4] == '-' else ''
+    category = ''
+    primary = entry.find(f'{arxiv_ns}primary_category')
+    if primary is not None:
+        category = (primary.get('term') or '').strip()
+    journal = f'arXiv ({category})' if category else 'arXiv'
+    return {
+        'title': title,
+        'authors': '\n'.join(authors),
+        'journal': journal,
+        'abstract': abstract,
+        'year': year,
+        'published_at': published_at or None,
+        'type': 'posted-content',
+        'publisher': 'arXiv',
+    }
+
+
+def crossref_metadata(doi: str, timeout: float = 10.0) -> Optional[dict]:
+    """Fetch title + authors + journal + abstract for a DOI.
+
+    Crossref is the primary source. An arXiv DOI that Crossref has not
+    ingested yet falls back to the arXiv API, which is where that record
+    actually lives. Returns dict with keys: title, authors, journal,
+    abstract, year, published_at, type, and publisher.
+    None on failure. Abstract may be empty if the source has none.
     """
+    meta = _crossref_work_metadata(doi, timeout=timeout)
+    if meta:
+        return meta
+    arxiv_id = _arxiv_id_from_doi(doi)
+    if not arxiv_id:
+        return None
+    return arxiv_metadata(arxiv_id, timeout=timeout)
+
+
+def _crossref_work_metadata(doi: str, timeout: float = 10.0) -> Optional[dict]:
     url = f'https://api.crossref.org/works/{urllib.parse.quote(doi, safe="/")}'
     try:
         req = urllib.request.Request(url, headers={
