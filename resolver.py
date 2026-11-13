@@ -201,14 +201,77 @@ _BOOK_REVIEW_TITLE_RE = re.compile(
     r'^\s*(?:\[?\s*)?book\s+reviews?\b',
     re.IGNORECASE,
 )
+# DOI prefixes whose proceedings article is the archival paper, not a
+# meeting abstract. Weather and climate conferences are not in this set.
+_ARCHIVAL_PROCEEDINGS_DOI_PREFIXES = (
+    '10.1109/',   # IEEE, including CVPR and IGARSS
+    '10.1145/',   # ACM
+    '10.1609/',   # AAAI
+    '10.18653/',  # ACL
+    '10.24963/',  # IJCAI
+)
+# Matched against the venue (container, journal, publisher), never the
+# article title. A title that merely mentions IEEE must not rescue an
+# AMS or EGU abstract.
+_ARCHIVAL_PROCEEDINGS_VENUE_RE = re.compile(
+    r'\b(?:ieee|acm|aaai|ijcai|neurips|nips|icml|iclr|cvpr|iccv|eccv|'
+    r'emnlp|naacl|pmlr|kdd)\b|'
+    r'association for computing machinery|'
+    r'association for computational linguistics|'
+    r'association for the advancement of artificial intelligence|'
+    r'neural information processing systems|'
+    r'proceedings of machine learning research|'
+    r'international conference on machine learning|'
+    r'international conference on learning representations|'
+    r'computer vision and pattern recognition',
+    re.IGNORECASE,
+)
+
+
+def _metadata_text(metadata_or_type, *names: str) -> str:
+    if isinstance(metadata_or_type, dict):
+        for name in names:
+            value = metadata_or_type.get(name)
+            if value:
+                return str(value)
+        return ''
+    for name in names:
+        value = getattr(metadata_or_type, name, '')
+        if value:
+            return str(value)
+    return ''
+
+
+def archival_proceedings_venue(metadata_or_type) -> bool:
+    """True when a proceedings article is the archival version in that field.
+
+    Computer science, IEEE, and machine-learning venues publish the paper
+    in the proceedings. Atmospheric and climate meetings usually publish
+    the paper later in a journal, so those abstracts stay blocked.
+    """
+    doi = _metadata_text(metadata_or_type, 'doi').strip().lower()
+    for prefix in ('https://doi.org/', 'http://doi.org/', 'doi:'):
+        if doi.startswith(prefix):
+            doi = doi[len(prefix):]
+            break
+    if any(doi.startswith(prefix) for prefix in _ARCHIVAL_PROCEEDINGS_DOI_PREFIXES):
+        return True
+    venue = ' '.join(
+        _metadata_text(metadata_or_type, name)
+        for name in ('journal', 'container', 'container_title', 'publisher')
+    )
+    return _ARCHIVAL_PROCEEDINGS_VENUE_RE.search(venue) is not None
 
 
 def blacklisted_work_type_reason(metadata_or_type) -> Optional[str]:
     """Return a skip reason for automatic intake, or None.
 
     Book chapters are allowed; edited-volume chapters can be useful primary
-    scholarly material. Book reviews and conference proceedings are skipped
-    for email, RSS, and retry intake. An explicit ``worker.py --add`` does
+    scholarly material. Book reviews are skipped. Weather and climate
+    conference proceedings are skipped because the meeting abstract is not
+    the paper. A proceedings article from an archival CS, IEEE, or machine
+    learning venue is not skipped here; the relevance filter still decides
+    whether it belongs in the library. An explicit ``worker.py --add`` does
     not use this filter, because the user asked for that record.
     """
     title = ''
@@ -229,6 +292,9 @@ def blacklisted_work_type_reason(metadata_or_type) -> Optional[str]:
     if work_type == 'book-review' or _BOOK_REVIEW_TITLE_RE.match(title):
         return 'book review work type/title'
     if work_type in _PROCEEDINGS_WORK_TYPES:
+        if (work_type == 'proceedings-article'
+                and archival_proceedings_venue(metadata_or_type)):
+            return None
         return f'conference/proceedings work type: {work_type}'
     return None
 
@@ -526,6 +592,7 @@ def crossref_metadata(doi: str, timeout: float = 10.0) -> Optional[dict]:
         'year': year,
         'published_at': _crossref_publication_date(msg),
         'type': msg.get('type') or '',
+        'publisher': msg.get('publisher') or '',
     }
 
 

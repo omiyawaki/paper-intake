@@ -42,6 +42,56 @@ def test_process_verified_paper_skips_blacklisted_work_type_before_glean_add(
     assert "book review" in outcome.detail
 
 
+def test_process_verified_paper_allows_archival_proceedings_with_blacklist_on(
+    monkeypatch,
+):
+    """The venue exception has to see the DOI. The container title here is
+    only 'IGARSS 2021', which is not itself an allowlisted name."""
+    add_calls = []
+
+    monkeypatch.setattr(
+        worker,
+        "crossref_metadata",
+        lambda doi: {
+            "type": "proceedings-article",
+            "title": "Radio-Zenith Interferometry",
+            "authors": "Bastian, Blossom Treesa",
+            "journal": "IGARSS 2021",
+            "publisher": "Institute of Electrical and Electronics Engineers",
+        },
+    )
+    monkeypatch.setattr(worker, "glean_find_by_title_and_doi", lambda *_: None)
+    monkeypatch.setattr(
+        worker,
+        "glean_quick_add",
+        lambda *args: add_calls.append(args) or ("Bastian2021Radiozenith", True),
+    )
+    monkeypatch.setattr(worker, "glean_get_pages", lambda *_: "")
+    monkeypatch.setattr(worker, "glean_clear_fields", lambda *_, **__: True)
+    monkeypatch.setattr(worker, "_glean_main_attachment_path", lambda *_: None)
+    monkeypatch.setattr(worker, "_check_supersession", lambda *_, **__: None)
+    monkeypatch.setattr(worker, "log", lambda *_, **__: None)
+    monkeypatch.setattr(worker.pdf_backlog, "tried_for", lambda **__: [])
+
+    outcome = worker._process_verified_paper(
+        worker.Paper(
+            title="Radio-Zenith Interferometry",
+            authors_line="Bastian, Blossom Treesa",
+            publisher_url="https://doi.org/10.1109/IGARSS47720.2021.9553249",
+        ),
+        "10.1109/IGARSS47720.2021.9553249",
+        "identifier",
+        set(),
+        False,
+        None,
+    )
+
+    assert outcome.status == "added"
+    assert add_calls == [
+        ("10.1109/IGARSS47720.2021.9553249", "Radio-Zenith Interferometry")
+    ]
+
+
 def test_process_verified_paper_adds_proceedings_when_blacklist_is_off(
     monkeypatch,
 ):

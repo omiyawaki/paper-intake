@@ -318,6 +318,7 @@ def _process_verified_paper(paper: Paper, doi: str, method: str,
     type_meta = manual_meta if manual_meta is not None else crossref_metadata(doi)
     type_payload = dict(type_meta or {})
     type_payload.setdefault('title', paper.title)
+    type_payload.setdefault('doi', doi)
     if apply_work_type_blacklist:
         skip_reason = blacklisted_work_type_reason(type_payload)
         if skip_reason:

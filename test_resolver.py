@@ -69,6 +69,49 @@ def test_work_type_blacklist_blocks_reviews_and_proceedings_but_not_book_chapter
     assert resolver.blacklisted_work_type_reason({"type": "journal-article"}) is None
 
 
+def test_archival_cs_proceedings_are_not_work_type_skipped():
+    ieee = {
+        "type": "proceedings-article",
+        "title": "Radio-Zenith Interferometry",
+        "journal": "IGARSS 2021",
+        "doi": "10.1109/IGARSS47720.2021.9553249",
+    }
+    pmlr = {
+        "type": "proceedings-article",
+        "title": "A learning paper",
+        "journal": "Proceedings of Machine Learning Research",
+        "publisher": "PMLR",
+    }
+    neurips = {
+        "type": "proceedings-article",
+        "title": "Attention",
+        "journal": "Advances in Neural Information Processing Systems",
+    }
+
+    assert resolver.blacklisted_work_type_reason(ieee) is None
+    assert resolver.blacklisted_work_type_reason(pmlr) is None
+    assert resolver.blacklisted_work_type_reason(neurips) is None
+
+
+def test_climate_meeting_proceedings_stay_skipped_even_if_the_title_says_ieee():
+    ams = {
+        "type": "proceedings-article",
+        "title": "An IEEE-style benchmark for heat extremes",
+        "journal": "104th American Meteorological Society Annual Meeting",
+        "doi": "10.1175/AMSANNUAL.2024.1",
+        "publisher": "American Meteorological Society",
+    }
+
+    assert resolver.blacklisted_work_type_reason(ams) == (
+        "conference/proceedings work type: proceedings-article"
+    )
+    assert resolver.blacklisted_work_type_reason({
+        "type": "proceedings-series",
+        "doi": "10.1109/IGARSS.series",
+        "publisher": "IEEE",
+    }) == "conference/proceedings work type: proceedings-series"
+
+
 def test_crossref_publication_date_prefers_complete_date_without_inventing_months():
     message = {
         "published": {"date-parts": [[2026]]},
