@@ -204,11 +204,12 @@ _BOOK_REVIEW_TITLE_RE = re.compile(
 
 
 def blacklisted_work_type_reason(metadata_or_type) -> Optional[str]:
-    """Return a skip reason for work categories we never want to intake.
+    """Return a skip reason for automatic intake, or None.
 
-    Book chapters are intentionally allowed; edited-volume chapters can be
-    useful primary scholarly material. Book reviews and conference/proceedings
-    records are not useful targets for this library.
+    Book chapters are allowed; edited-volume chapters can be useful primary
+    scholarly material. Book reviews and conference proceedings are skipped
+    for email, RSS, and retry intake. An explicit ``worker.py --add`` does
+    not use this filter, because the user asked for that record.
     """
     title = ''
     if isinstance(metadata_or_type, dict):

@@ -1327,6 +1327,19 @@ def _remember_operation_response(
         _OPERATION_RESPONSE_CACHE[operation_id] = (status, dict(body))
 
 
+def _worker_add_skipped(worker_output: str) -> bool:
+    """True when ``worker.py --add`` skipped instead of writing a record.
+
+    Exit 0 is not enough. A work-type skip is a clean outcome for automatic
+    intake, and the report still says SKIPPED_WORK_TYPE. An explicit add
+    that only skipped must not look like a committed library change.
+    """
+    return (
+        'SKIPPED_WORK_TYPE' in worker_output
+        or 'SKIPPED (work type)' in worker_output
+    )
+
+
 def _review_add_worker_timeout_body(
     doi: str,
     timeout_seconds: int = REVIEW_ADD_WORKER_TIMEOUT_S,
@@ -1692,6 +1705,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 'ok': False, 'error': 'worker_failed',
                 'rc': r.returncode,
                 'detail': (r.stderr or r.stdout).strip()[:600],
+            }
+        worker_output = f'{r.stdout or ""}\n{r.stderr or ""}'
+        if _worker_add_skipped(worker_output):
+            return {
+                'ok': False,
+                'error': 'worker_skipped',
+                'detail': (r.stderr or r.stdout or 'worker skipped this work type').strip()[:600],
             }
         # The worker has committed the record. Tell clients now. The
         # index watcher also notices the WAL, but a checkpoint can lag

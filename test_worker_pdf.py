@@ -42,6 +42,77 @@ def test_process_verified_paper_skips_blacklisted_work_type_before_glean_add(
     assert "book review" in outcome.detail
 
 
+def test_process_verified_paper_adds_proceedings_when_blacklist_is_off(
+    monkeypatch,
+):
+    add_calls = []
+
+    monkeypatch.setattr(
+        worker,
+        "crossref_metadata",
+        lambda doi: {
+            "type": "proceedings-article",
+            "title": "Radio-Zenith Interferometry",
+            "authors": "Bastian, Blossom Treesa",
+            "journal": "IGARSS",
+        },
+    )
+    monkeypatch.setattr(worker, "glean_find_by_title_and_doi", lambda *_: None)
+    monkeypatch.setattr(
+        worker,
+        "glean_quick_add",
+        lambda *args: add_calls.append(args) or ("Bastian2021Radiozenith", True),
+    )
+    monkeypatch.setattr(worker, "glean_get_pages", lambda *_: "")
+    monkeypatch.setattr(worker, "glean_clear_fields", lambda *_, **__: True)
+    monkeypatch.setattr(worker, "_glean_main_attachment_path", lambda *_: None)
+    monkeypatch.setattr(worker, "_check_supersession", lambda *_, **__: None)
+    monkeypatch.setattr(worker, "log", lambda *_, **__: None)
+    monkeypatch.setattr(worker.pdf_backlog, "tried_for", lambda **__: [])
+
+    outcome = worker._process_verified_paper(
+        worker.Paper(
+            title="Radio-Zenith Interferometry",
+            authors_line="Bastian, Blossom Treesa",
+            publisher_url="https://doi.org/10.1109/IGARSS47720.2021.9553249",
+        ),
+        "10.1109/IGARSS47720.2021.9553249",
+        "identifier",
+        set(),
+        False,
+        None,
+        apply_work_type_blacklist=False,
+    )
+
+    assert outcome.status == "added"
+    assert add_calls == [
+        ("10.1109/IGARSS47720.2021.9553249", "Radio-Zenith Interferometry")
+    ]
+
+
+def test_explicit_add_does_not_treat_work_type_skip_as_success():
+    outcome = worker.EmailOutcome(
+        message_id=None,
+        eml_path="<cli add>",
+        subject="CLI add",
+        paper_outcomes=[
+            worker.PaperOutcome(
+                worker.Paper(
+                    title="Proceedings paper",
+                    authors_line="Bastian",
+                    publisher_url="https://doi.org/10.1109/x",
+                ),
+                "skipped_work_type",
+                doi="10.1109/x",
+                detail="conference/proceedings work type: proceedings-article",
+            )
+        ],
+    )
+
+    assert outcome.all_clean is True
+    assert worker._explicit_add_succeeded(outcome) is False
+
+
 def test_process_verified_paper_allows_book_chapter_work_type(
     monkeypatch,
     tmp_path: Path,
@@ -331,12 +402,13 @@ def test_run_add_keeps_known_doi_when_landing_url_is_unparsed(monkeypatch):
 
     monkeypatch.setattr(worker, "resolve_doi", fail_resolve)
 
-    def fake_verified(paper, doi, method, added, dry_run, fetcher, manual_meta=None):
+    def fake_verified(paper, doi, method, added, dry_run, fetcher, manual_meta=None, **kwargs):
         seen["doi"] = doi
         seen["method"] = method
         seen["url"] = paper.publisher_url
         seen["added"] = added
         seen["dry_run"] = dry_run
+        seen["apply_work_type_blacklist"] = kwargs.get("apply_work_type_blacklist")
         return worker.PaperOutcome(paper, "added", doi=doi, method=method)
 
     monkeypatch.setattr(worker, "_process_verified_paper", fake_verified)
@@ -349,4 +421,5 @@ def test_run_add_keeps_known_doi_when_landing_url_is_unparsed(monkeypatch):
         "url": landing,
         "added": set(),
         "dry_run": True,
+        "apply_work_type_blacklist": False,
     }

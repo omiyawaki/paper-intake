@@ -301,23 +301,29 @@ def _process_verified_paper(paper: Paper, doi: str, method: str,
                              already_added_dois: set[str],
                              dry_run: bool,
                              fetcher: Optional[PdfFetcher],
-                             manual_meta: Optional[dict] = None) -> PaperOutcome:
+                             manual_meta: Optional[dict] = None,
+                             *,
+                             apply_work_type_blacklist: bool = True,
+                             ) -> PaperOutcome:
     """Post-verify pipeline: dedup -> add -> cleanup -> PDF -> supersession.
 
     Callers are `_process_paper` (after CrossRef round-trip passes) and
     the retry-queue processor (after a previously-404ing DOI resolves).
     Both enter here with a DOI that publishers.json accepted and CrossRef
-    now confirms.
+    now confirms. Automatic intake applies the work-type blacklist.
+    ``run_add`` does not: an identifier the user named is written even
+    when Crossref calls it a proceedings article or a book review.
     """
     doi_lc = doi.lower()
     type_meta = manual_meta if manual_meta is not None else crossref_metadata(doi)
     type_payload = dict(type_meta or {})
     type_payload.setdefault('title', paper.title)
-    skip_reason = blacklisted_work_type_reason(type_payload)
-    if skip_reason:
-        log(f'SKIPPED (work type): {doi} — {skip_reason}')
-        return PaperOutcome(paper, 'skipped_work_type', doi=doi,
-                            method=method, detail=skip_reason)
+    if apply_work_type_blacklist:
+        skip_reason = blacklisted_work_type_reason(type_payload)
+        if skip_reason:
+            log(f'SKIPPED (work type): {doi} — {skip_reason}')
+            return PaperOutcome(paper, 'skipped_work_type', doi=doi,
+                                method=method, detail=skip_reason)
 
     if doi_lc in already_added_dois:
         log(f'DUPLICATE in batch: {doi} — already processed from earlier email')
@@ -584,6 +590,18 @@ def _check_supersession(new_pid: str, new_doi: str,
 
 # ---------- orchestrators for each mode ----------
 
+def _explicit_add_succeeded(outcome: EmailOutcome) -> bool:
+    """An explicit add succeeds only when the record was written or was already there.
+
+    Automatic intake treats a work-type skip as a clean outcome. ``--add``
+    must not: the caller asked for that DOI, and a skip leaves the library
+    unchanged.
+    """
+    return bool(outcome.paper_outcomes) and all(
+        o.status in {'added', 'duplicate'} for o in outcome.paper_outcomes
+    )
+
+
 def run_add(identifier: str, dry_run: bool):
     """Add a single paper given an identifier (DOI, arXiv ID, or URL).
 
@@ -625,7 +643,8 @@ def run_add(identifier: str, dry_run: bool):
                                    subject=f'Review add {identifier}')
             po = _process_verified_paper(
                 paper, doi, 'review-queue', added_dois, dry_run, fetcher,
-                manual_meta=review_meta)
+                manual_meta=review_meta,
+                apply_work_type_blacklist=False)
             outcome.paper_outcomes.append(po)
         finally:
             if fetcher:
@@ -633,10 +652,9 @@ def run_add(identifier: str, dry_run: bool):
         if not dry_run:
             _emit_digest_events([outcome])
         _maybe_regen_inventory([outcome])
-        if not outcome.all_clean:
-            _report([outcome])
-            sys.exit(2)
         _report([outcome])
+        if not _explicit_add_succeeded(outcome):
+            sys.exit(2)
         return
 
     # The landing URL is for PDF fetch only. Legacy AMS links include an
@@ -657,7 +675,8 @@ def run_add(identifier: str, dry_run: bool):
         outcome = EmailOutcome(message_id=None, eml_path='<cli add>',
                                subject=f'CLI add {identifier}')
         po = _process_verified_paper(
-            paper, doi, 'identifier', added_dois, dry_run, fetcher)
+            paper, doi, 'identifier', added_dois, dry_run, fetcher,
+            apply_work_type_blacklist=False)
         outcome.paper_outcomes.append(po)
     finally:
         if fetcher:
@@ -670,7 +689,7 @@ def run_add(identifier: str, dry_run: bool):
         # or explicit decisions.py CLI for cases where the filter was consulted.
         pass
     _report([outcome])
-    if not outcome.all_clean:
+    if not _explicit_add_succeeded(outcome):
         sys.exit(2)
 
 
