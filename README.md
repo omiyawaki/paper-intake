@@ -1,96 +1,80 @@
-# paper_intake
+# paper-intake
 
-Automates getting academic papers into glean from multiple sources, with an LLM-based relevance filter that decides what's worth saving. `mini` is the sole backend for polling, publisher and open-access retrieval, the backlog API, digests, and the archive lane. Older paywalled papers that miss the publisher path are handed to the archive worker for Sci-Hub, LibGen, and Anna's Archive retrieval.
+An automated intake pipeline for academic papers. It watches Google Scholar
+alert emails and journal RSS feeds, uses an LLM relevance filter to decide
+what is worth keeping, resolves each paper to a DOI, and adds it to my
+[glean](https://github.com/omiyawaki/glean) library with its PDF.
 
-## Sources
+I built it because keeping up with the literature meant triaging dozens of
+alert emails and feed items by hand every week. The pipeline does the
+resolving, de-duplication and fetching, and leaves me only the borderline
+decisions.
 
-| Trigger | Mechanism |
-|---|---|
-| Google Scholar email alerts | launchd ticks every 5 min, polls iCloud INBOX directly via IMAP without a Mail.app dependency; routes new alerts through the worker |
-| Journal RSS feeds | launchd same tick, polls per-feed-cadence with conditional GET; runs items through LLM relevance filter before the worker |
-| Manual / LLM CLI | `worker.py --add <DOI \| arXiv ID \| URL>`, or via the `add-paper` skill |
+## How it works
 
-All three converge on the same `_process_paper` pipeline: classify → dedup (against glean's index) → quick-add to glean → strip noise (abstract, bogus pages) → fetch PDF → supersession check → inventory regen.
+```
+Scholar alert emails (IMAP) --\
+Journal RSS/Atom feeds -------+--> relevance filter --> resolver --> glean add --> PDF fetch
+Manual: DOI / arXiv ID / URL -/        (save/maybe/skip)  (DOI + Crossref)
+```
 
-If DOI extraction succeeds but CrossRef verification temporarily 404s, the worker queues the item in `pending_verify.json` and retries later with exponential backoff instead of leaving the source alert in the inbox forever. Exhausted retries move to `pending_verify_gaveup.json` for manual review.
-
-## Relevance filter
-
-For RSS items and any future source that needs filtering, an LLM classifies papers as `save`, `maybe`, or `skip`. The default configuration uses only Grok (xAI CLI, sandboxed read-only). Legacy backends (Claude, Codex, Gemini) remain available for backward compatibility but are no longer required.
-
-To use multiple backends for consensus voting, pass `--backend-allowlist grok,claude` (or any combination). Majority wins. Ties / save-vs-skip disagreements demote to `maybe` for human review.
-
-The filter reads two profile files:
-
-- `interests.md`: auto-generated topic profile. Regenerate it from the library with `build_interests.py --cli grok`.
-- `interests_context.md`: hand-curated philosophical preferences. Do not auto-regenerate this file.
-
-User decisions on `maybe` items are captured in `decisions.jsonl` and replayed as few-shot calibration in subsequent filter calls.
+1. **Sources.** `mail_imap.py` reads Scholar alerts directly over IMAP.
+   `custom_poller.py` polls the feeds in `feeds.json` with conditional GET
+   and a per-feed cadence learned over time (`cadence.py`).
+2. **Relevance filter.** `relevance_filter.py` asks an LLM to classify each
+   item as `save`, `maybe` or `skip`, given a topic profile
+   (`interests.md`, regenerated from the library by `build_interests.py`)
+   and a hand-written preference file (`interests_context.md`). Several
+   backends can vote; ties demote to `maybe`. Decisions on `maybe` items are
+   recorded (`decisions.py`) and replayed as few-shot examples later.
+   `eval_filter.py` scores the filter against a labeled set.
+3. **Resolver.** `resolver.py` extracts and normalizes DOIs and arXiv IDs
+   from messy alert text and verifies them against Crossref. If Crossref is
+   temporarily unavailable the item goes to a retry queue with exponential
+   backoff instead of being dropped (`retry_queue.py`).
+4. **Add and de-duplicate.** `worker.py` checks the library for duplicates,
+   adds the record, merges preprints into their journal versions
+   (`supersession.py`) and regenerates the publisher inventory.
+5. **PDF acquisition.** `pdf_fetch.py` drives headless Chromium against
+   publisher pages. Papers that cannot be fetched go to a backlog served by
+   `pdf_backlog_server.py` and shown in the glean-mac app.
+6. **Digest.** `digest.py` emails a periodic summary of what was added and
+   what needs attention.
 
 ## Layout
 
 ```
-worker.py              core add pipeline
-resolver.py            DOI extraction, normalization, CrossRef metadata
-pdf_fetch.py           headless Chromium PDF acquisition (publisher / OA)
-archive_mirrors.py     live Sci-Hub / LibGen / Anna's Archive mirror discovery
-archive_fetch.py       mini-side archive PDF downloaders
-archive_worker.py      mini LaunchAgent: drain the local archive queue → /attach
-migrate_archive_pending.py  one-shot: route existing backlog to archive
-supersession.py        preprint→journal merge logic
-retry_queue.py         delayed re-check queue for not-yet-indexed DOIs
-publishers.json        URL→DOI patterns (data-driven, editable)
-inventory.py           regenerate library_publishers.md
-build_interests.py     regenerate interests.md from library via LLM (default: grok)
-relevance_filter.py    LLM-based consensus classifier (default: grok only)
-routing.py             shared save/maybe/skip + journal name helpers (used by poller)
-custom_poller.py       active direct RSS poller (feeds.json + conditional GET + cadence)
-cadence.py             per-feed poll cadence learning
-feeds.json             list of monitored journal RSS/Atom feeds (edit freely)
-decisions.py           user-decision capture (CLI: accept / reject / show)
-eval_filter.py         labeled-set evaluation harness for the filter
-recover_state.py       rebuild feed_state.json from live feed contents
-deploy.sh              rsync code/config to the mini backend without runtime state
-
-interests.md           auto-generated
-interests_context.md   hand-curated
-library_publishers.md  local generated DOI-prefix inventory (git-ignored)
-
-install/
-  com.miyawaki.paperintake.plist      mini launchd polling job
-  mb/*.plist                          legacy local-frontend plists for mb only
-  mini/*.plist                        backlog, digest, inbox, and archive jobs
-  skills/add-paper/SKILL.md           LLM skill for Grok/Cursor/Claude
-  install.sh                          installs by host role
+worker.py            core add pipeline
+resolver.py          DOI extraction, normalization, Crossref metadata
+relevance_filter.py  LLM classifier with consensus voting
+custom_poller.py     RSS/Atom poller with conditional GET
+cadence.py           per-feed poll cadence learning
+pdf_fetch.py         headless-Chromium PDF acquisition
+pdf_backlog*.py      backlog store and HTTP API
+supersession.py      preprint -> journal version merging
+retry_queue.py       delayed re-check queue
+digest.py            email digest
+eval_filter.py       evaluation harness for the filter
+install/             launchd job definitions
+test_*.py            pytest suite (no live network)
 ```
 
-## PDF acquisition lanes
+## Run
 
-1. **Publisher / OA:** `glean add` and `glean backfill-pdfs` call `pdf_fetch.py` on `mini`.
-2. On first miss, if publication year ≤ current year − 1 → mark `archive_pending` in `pdf_backlog.json`.
-3. **Archive:** `archive_worker.py` polls the colocated loopback API, tries Sci-Hub for articles or LibGen for books and chapters, then Anna's Archive, and posts the PDF to the local `/attach` endpoint.
-
-Mirror lists are refreshed from sci-hub.pub and open-slum.org (with static seed fallbacks).
-
-## Install on a new machine
+This is a personal tool and it assumes my environment: a shared Pixi Python
+environment, macOS launchd jobs, and a glean library. To try the pieces:
 
 ```bash
-git clone <repo> ~/tools/paper_intake
-cd ~/tools/paper_intake
-~/tools/bringup/bin/setup-python-env.sh
-~/tools/bringup/python-env/.pixi/envs/tools/bin/python -m playwright install chromium
-./install/install.sh
+pip install pytest feedparser httpx playwright   # plus the packages imported by each module
+python worker.py --add 10.1000/example-doi        # add one paper by DOI, arXiv ID or URL
+python eval_filter.py --help                       # evaluate the relevance filter
 ```
 
-Then per `SETUP.md`:
-- Edit `interests_context.md` to your preferences
-- Generate first `interests.md`: `paper-intake build-interests --bootstrap 3 --cli grok`
+`SETUP.md` has the full setup, including the mail account, the LLM CLI and
+the launchd installation. Several scripts have absolute paths under my home
+directory that need editing on another machine, and the test suite expects the
+same shared environment.
 
-Only `mini` should run the backend LaunchAgents. Running the installer on
-`work` or `mm` removes and disables the retired jobs.
+## License
 
-## Known machine-specific paths
-
-The code currently has hardcoded paths under `/Users/miyawaki/`. To port to another username, search-and-replace those paths or set up symlinks.
-
-See `SETUP.md` for full operational details.
+Suggested: MIT. Not yet applied; add a `LICENSE` file when this is made public.
