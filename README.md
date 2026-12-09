@@ -79,4 +79,4 @@ environment.
 
 ## License
 
-Suggested: MIT. Not yet applied; add a `LICENSE` file when this is made public.
+MIT. See [LICENSE](LICENSE).
