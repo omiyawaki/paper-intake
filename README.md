@@ -2,13 +2,15 @@
 
 An automated intake pipeline for academic papers. It watches Google Scholar
 alert emails and journal RSS feeds, uses an LLM relevance filter to decide
-what is worth keeping, resolves each paper to a DOI, and adds it to my
+what is worth keeping, resolves each paper to a DOI, and adds it to a
 [glean](https://github.com/omiyawaki/glean) library with its PDF.
+
+## Why
 
 I built it because keeping up with the literature meant triaging dozens of
 alert emails and feed items by hand every week. The pipeline does the
-resolving, de-duplication and fetching, and leaves me only the borderline
-decisions.
+resolving, de-duplication and fetching, and leaves only the borderline
+decisions for a person.
 
 ## How it works
 
@@ -61,7 +63,7 @@ test_*.py            pytest suite (no live network)
 
 ## Run
 
-This is a personal tool and it assumes my environment: a shared Pixi Python
+This is a personal tool and it assumes a particular environment: a shared Pixi Python
 environment, macOS launchd jobs, and a glean library. To try the pieces:
 
 ```bash
@@ -71,9 +73,9 @@ python eval_filter.py --help                       # evaluate the relevance filt
 ```
 
 `SETUP.md` has the full setup, including the mail account, the LLM CLI and
-the launchd installation. Several scripts have absolute paths under my home
-directory that need editing on another machine, and the test suite expects the
-same shared environment.
+the launchd installation. Several scripts contain absolute paths that need
+editing on another machine, and the test suite expects the same shared
+environment.
 
 ## License
 
