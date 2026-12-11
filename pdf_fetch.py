@@ -4,11 +4,14 @@ Given a (DOI, publisher URL, title) tuple, try to fetch a PDF and save it
 to a local staging directory as "Title.pdf". Chain:
 
     1. Build candidate PDF URLs from publisher patterns + Unpaywall.
-    2. For each candidate, launch headless Chromium, load the landing
-       page (to clear any WAF challenge / set session cookies), then
-       fetch the PDF via the browser's shared cookie jar.
-    3. Validate that the response is actually a PDF (%PDF- magic + size).
-    4. Save to staging dir. Caller hands the staged file to glean via
+    2. For each candidate, try a cheap browser-UA HTTP GET first. Public
+       publisher PDFs (AMS xml→pdf, Copernicus, arXiv, many Unpaywall
+       publishedVersion links) succeed here without Chromium.
+    3. If the direct GET fails, launch headless Chromium, load the
+       landing page (to clear any WAF challenge / set session cookies),
+       then fetch the PDF via the browser's shared cookie jar.
+    4. Validate that the response is actually a PDF (%PDF- magic + size).
+    5. Save to staging dir. Caller hands the staged file to glean via
        glean_set_attachment(..., move=True).
 
 Known coverage: AMS Journals, open-access journals without Cloudflare.
@@ -36,6 +39,8 @@ PDF_STAGING_DIR = os.path.expanduser(
 
 DEFAULT_PDF_TIMEOUT_MS = 90000
 DEFAULT_LANDING_WAIT_MS = 3000
+DEFAULT_DIRECT_GET_TIMEOUT_S = 15
+MAX_DIRECT_PDF_BYTES = 80 * 1024 * 1024
 
 SAFARI_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -82,19 +87,45 @@ def resolve_ams_landing_url(doi: str) -> Optional[str]:
     except Exception:
         return None
     if final.endswith('.xml'):
-        return final
+        return _normalize_ams_url(final)
     return None
 
 
-def build_candidates(doi: str, publisher_url: str) -> list[Candidate]:
-    """Return candidate PDF URLs to try, in order of expected success."""
+def _normalize_ams_url(url: str) -> str:
+    """Drop the legacy :443 that AMS still puts on some doi.org redirects."""
+    return (url or '').replace(
+        '://journals.ametsoc.org:443/',
+        '://journals.ametsoc.org/',
+    )
+
+
+def _ams_xml_landing(doi: str, publisher_url: str) -> Optional[str]:
+    """Return a journals.ametsoc.org .xml view URL, or None."""
+    url = _normalize_ams_url(publisher_url or '')
+    if url.endswith('.xml'):
+        return url
+    resolved = resolve_ams_landing_url(doi)
+    return _normalize_ams_url(resolved) if resolved else None
+
+
+def _ams_pdf_url(xml_url: str) -> Optional[str]:
+    if not xml_url.endswith('.xml'):
+        return None
+    return xml_url[:-4] + '.pdf'
+
+
+def _publisher_pattern_candidates(doi: str, publisher_url: str) -> list[Candidate]:
+    """Deterministic publisher URL patterns. No third-party index calls."""
     out: list[Candidate] = []
     prefix = doi.split('/', 1)[0] if '/' in doi else ''
 
-    # AMS (10.1175): alert URL is ".../<id>.xml" — swap to ".pdf".
-    if prefix == '10.1175' and publisher_url.endswith('.xml'):
-        pdf = publisher_url[:-4] + '.pdf'
-        out.append(Candidate('ams-xml-to-pdf', publisher_url, pdf))
+    # AMS (10.1175): ".../<id>.xml" → ".pdf". Email alerts already carry
+    # the .xml URL; DOI-only adds resolve it via doi.org.
+    if prefix == '10.1175':
+        landing = _ams_xml_landing(doi, publisher_url)
+        pdf = _ams_pdf_url(landing or '')
+        if landing and pdf:
+            out.append(Candidate('ams-xml-to-pdf', landing, pdf))
 
     # Wiley / AGU (10.1029, 10.1002, ...): /doi/pdfdirect/ then /doi/pdf/.
     if 'wiley' in publisher_url or prefix in ('10.1002', '10.1029'):
@@ -211,32 +242,39 @@ def build_candidates(doi: str, publisher_url: str) -> list[Candidate]:
             f'https://www.researchsquare.com/article/{rsid}/v1/pdf',
         ))
 
-    # Unpaywall — only publishedVersion (typeset journal copy).
+    return out
+
+
+def _index_oa_candidates(doi: str) -> list[Candidate]:
+    """Unpaywall / OpenAlex / EuropePMC / Crossref publishedVersion links."""
+    out: list[Candidate] = []
     for up in _unpaywall_pdf_candidates(doi):
         out.append(up)
-
-    # OpenAlex — second opinion against Unpaywall. Same strict
-    # publishedVersion filter; often surfaces locations Unpaywall missed.
     for oa in _openalex_pdf_candidates(doi):
         out.append(oa)
-
-    # EuropePMC — publisher-typeset PMC deposits. Skipped if the PMC
-    # entry is an author manuscript.
     for ep in _europepmc_pdf_candidates(doi):
         out.append(ep)
-
-    # CrossRef `link` field (populated by some publishers).
     for cr in _crossref_link_candidates(doi):
         out.append(cr)
+    return out
 
-    # Dedupe preserving order.
+
+def _dedupe_candidates(candidates: list[Candidate]) -> list[Candidate]:
     seen = set()
     unique = []
-    for c in out:
+    for c in candidates:
         if c.pdf_url not in seen:
             seen.add(c.pdf_url)
             unique.append(c)
     return unique
+
+
+def build_candidates(doi: str, publisher_url: str) -> list[Candidate]:
+    """Return candidate PDF URLs to try, in order of expected success."""
+    return _dedupe_candidates(
+        _publisher_pattern_candidates(doi, publisher_url)
+        + _index_oa_candidates(doi)
+    )
 
 
 def _unpaywall_pdf_candidates(doi: str) -> list[Candidate]:
@@ -547,6 +585,46 @@ def _landing_wait_ms() -> int:
     return _env_int('PAPER_INTAKE_PDF_LANDING_WAIT_MS', DEFAULT_LANDING_WAIT_MS)
 
 
+def _direct_get_timeout_s() -> float:
+    timeout_ms = _pdf_timeout_ms()
+    # Direct GET should stay well inside the per-candidate budget so an
+    # add with PAPER_INTAKE_PDF_TIMEOUT_MS=20000 still finishes.
+    return min(DEFAULT_DIRECT_GET_TIMEOUT_S, max(1.0, timeout_ms / 1000.0))
+
+
+def _looks_like_pdf_bytes(body: bytes) -> bool:
+    return bool(body) and body[:5].startswith(b'%PDF-') and len(body) >= 20_000
+
+
+def _direct_get_pdf(url: str, timeout: Optional[float] = None) -> Optional[bytes]:
+    """Browser-UA GET with no cookies. Returns PDF bytes, else None.
+
+    Public publisher PDFs (AMS xml→pdf, Copernicus, arXiv) succeed here.
+    Cookie-walled or Cloudflare URLs fail and fall through to Playwright.
+    """
+    if not url:
+        return None
+    timeout_s = DEFAULT_DIRECT_GET_TIMEOUT_S if timeout is None else timeout
+    req = urllib.request.Request(url, headers={'User-Agent': SAFARI_UA})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as response:
+            content_length = response.headers.get('content-length')
+            if content_length:
+                try:
+                    if int(content_length) > MAX_DIRECT_PDF_BYTES:
+                        return None
+                except ValueError:
+                    pass
+            body = response.read(MAX_DIRECT_PDF_BYTES + 1)
+    except Exception:
+        return None
+    if len(body) > MAX_DIRECT_PDF_BYTES:
+        return None
+    if not _looks_like_pdf_bytes(body):
+        return None
+    return body
+
+
 # ---------- filesystem ----------
 
 _FORBIDDEN = r'/\\:*?"<>|'
@@ -624,36 +702,63 @@ def fetch_pdf(doi: str, publisher_url: str, title: str,
               dir_path: Optional[str] = None) -> FetchResult:
     """Try the candidate chain. Save on first success. Return FetchResult.
 
-    Each candidate is attempted twice (with a brief backoff) to absorb the
-    transient 403 / WAF challenges that publisher CDNs occasionally throw
-    at headless browsers even when the same URL works seconds earlier.
+    Each candidate is attempted as a direct HTTP GET first. Public PDFs
+    return in a couple of seconds without launching Chromium. Playwright
+    is the fallback, and is retried once with a brief backoff to absorb
+    the transient 403 / WAF challenges that publisher CDNs occasionally
+    throw at headless browsers even when the same URL works seconds earlier.
     """
     import time
-    candidates = build_candidates(doi, publisher_url)
-    if not candidates:
-        return FetchResult(None, None, [], 'no candidates')
+    publisher_candidates = _dedupe_candidates(
+        _publisher_pattern_candidates(doi, publisher_url)
+    )
     owned = fetcher is None
     f = fetcher or PdfFetcher()
     tried: list[str] = []
     timeout_ms = _pdf_timeout_ms()
     landing_wait_ms = _landing_wait_ms()
-    try:
-        for c in candidates:
-            tried.append(c.label)
+    direct_timeout_s = _direct_get_timeout_s()
+    seen_pdf_urls: set[str] = set()
+
+    def try_one(c: Candidate) -> Optional[bytes]:
+        if c.pdf_url in seen_pdf_urls:
+            return None
+        seen_pdf_urls.add(c.pdf_url)
+        tried.append(c.label)
+        body = None
+        if not c.via_download:
+            body = _direct_get_pdf(c.pdf_url, timeout=direct_timeout_s)
+        if not body:
             body = f.try_candidate(
                 c,
                 landing_wait_ms=landing_wait_ms,
                 timeout_ms=timeout_ms,
             )
+        if not body:
+            # One retry after a short pause — many CDN failures clear
+            # within a few seconds (rate-limit windows, WAF cookies).
+            time.sleep(3)
+            if not c.via_download:
+                body = _direct_get_pdf(c.pdf_url, timeout=direct_timeout_s)
             if not body:
-                # One retry after a short pause — many CDN failures clear
-                # within a few seconds (rate-limit windows, WAF cookies).
-                time.sleep(3)
                 body = f.try_candidate(
                     c,
                     landing_wait_ms=landing_wait_ms,
                     timeout_ms=timeout_ms,
                 )
+        return body
+
+    try:
+        for c in publisher_candidates:
+            body = try_one(c)
+            if body:
+                name = save_to_attachments(body, title, dir_path=dir_path)
+                return FetchResult(name, c.label, tried)
+        oa_candidates = _dedupe_candidates(_index_oa_candidates(doi))
+        if not publisher_candidates and not oa_candidates:
+            return FetchResult(None, None, [], 'no candidates')
+        for c in oa_candidates:
+            body = try_one(c)
             if body:
                 name = save_to_attachments(body, title, dir_path=dir_path)
                 return FetchResult(name, c.label, tried)

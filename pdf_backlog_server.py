@@ -883,12 +883,14 @@ def _parse_backfill_iso(ts: str) -> float:
 
 
 def _backfill_entry_due(entry: dict, *, now: float) -> bool:
+    tried = list(entry.get('tried') or [])
     # Archive-routed entries are owned by the archive worker (Sci-Hub /
-    # LibGen / Anna's Archive). The publisher lane must not keep launching Chromium
-    # against paywalled Nature/Elsevier classics that already failed once.
-    if pdf_backlog.is_archive_routed(entry):
+    # LibGen / Anna's Archive) once the publisher lane has actually
+    # tried a candidate. Untried entries stay here so a public PDF is
+    # not stranded until mini/Sci-Hub come back.
+    if pdf_backlog.is_archive_routed(entry) and tried:
         return False
-    if set(entry.get('tried') or []) == {'no-candidates'}:
+    if set(tried) == {'no-candidates'}:
         # Still hand age-eligible no-candidate entries to archive once.
         year = entry.get('year')
         if year is None:
@@ -901,9 +903,12 @@ def _backfill_entry_due(entry: dict, *, now: float) -> bool:
                 entry.get('doi') or '',
                 title=entry.get('title') or '',
                 citekey=entry.get('citekey') or '',
+                tried=tried,
                 year=year,
             )
         return False
+    if not tried:
+        return True
     last_at = _parse_backfill_iso(entry.get('last_attempt_at') or '')
     return not last_at or (now - last_at) >= BACKFILL_RETRY_S
 
@@ -921,6 +926,7 @@ def _next_backfill_entry(entries: list[dict], *, now: float) -> dict | None:
     return min(
         eligible,
         key=lambda entry: (
+            0 if not (entry.get('tried') or []) else 1,
             _parse_backfill_iso(entry.get('last_attempt_at') or ''),
             entry.get('added_at') or '',
             entry.get('citekey') or '',

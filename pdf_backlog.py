@@ -90,7 +90,9 @@ def add(doi: str, *, title: str = '', citekey: str = '',
     overwriting it.
 
     When route_archive is True (default), age-eligible publisher misses
-    are immediately marked archive_pending for the mini archive worker.
+    that actually tried a candidate are marked archive_pending for the
+    mini archive worker. Entries with an empty `tried` list stay on the
+    publisher/OA lane so a public PDF is not sent to Sci-Hub untried.
     """
     if not doi and not citekey:
         return
@@ -114,6 +116,7 @@ def add(doi: str, *, title: str = '', citekey: str = '',
             entry.get('doi') or '',
             title=entry.get('title') or '',
             citekey=entry.get('citekey') or '',
+            tried=entry.get('tried') or [],
             year=entry.get('year'),
             form=entry.get('form'),
             record_type=entry.get('record_type') or '',
@@ -752,16 +755,22 @@ def maybe_route_to_archive(
 
     Returns 'archive_pending' when routed, else 'publisher_failed'.
     Does not clear existing archive_state=failed (mini reports that).
+    Does not route when no publisher candidate was actually tried — a
+    public AMS/Copernicus PDF should not wait on Sci-Hub for that.
     """
-    _ = tried  # history already merged by add() when called from there
     resolved_year = resolve_year(year=year, citekey=citekey, doi=doi)
     if not is_archive_age_eligible(resolved_year):
         return 'publisher_failed'
-    # Don't re-open a failed archive entry into pending just because the
-    # publisher lane re-queued tried labels; the archive lane owns retries.
+    labels = list(tried or [])
     data = _load()
     key = _entry_key(doi, citekey)
     existing = data.get(key) if key else None
+    if existing:
+        labels = sorted(set(labels) | set(existing.get('tried') or []))
+    if not labels:
+        return 'publisher_failed'
+    # Don't re-open a failed archive entry into pending just because the
+    # publisher lane re-queued tried labels; the archive lane owns retries.
     if existing and existing.get('archive_state') == 'failed':
         return ARCHIVE_FETCH_FAILED
     if existing and existing.get('archive_state') == 'pending':

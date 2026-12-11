@@ -68,6 +68,25 @@ def test_maybe_route_to_archive(monkeypatch, tmp_path):
     assert any(e["doi"] == "10.1038/315207a0" for e in queue)
 
 
+def test_add_does_not_archive_route_untried_old_paper(monkeypatch, tmp_path):
+    backlog = tmp_path / "pdf_backlog.json"
+    monkeypatch.setattr(pdf_backlog, "BACKLOG_PATH", backlog)
+    monkeypatch.setattr(pdf_backlog, "GLEAN_INDEX", tmp_path / "missing.sqlite")
+
+    pdf_backlog.add(
+        "10.1175/1520-0469(1974)031<0444:TMVOTE>2.0.CO;2",
+        title="Eddy heat fluxes",
+        citekey="Stone1974Meridional",
+        tried=[],
+    )
+    entry = pdf_backlog._load()[
+        "10.1175/1520-0469(1974)031<0444:tmvote>2.0.co;2"
+    ]
+    assert entry.get("archive_state") in (None, "")
+    assert entry["tried"] == []
+    assert pdf_backlog.list_archive_queue() == []
+
+
 def test_record_archive_attempt_and_cooldown(monkeypatch, tmp_path):
     backlog = tmp_path / "pdf_backlog.json"
     monkeypatch.setattr(pdf_backlog, "BACKLOG_PATH", backlog)

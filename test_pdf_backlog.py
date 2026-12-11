@@ -808,6 +808,60 @@ def test_resolve_backfill_entry_refreshes_stale_citekey_from_doi(monkeypatch):
     ]
 
 
+def test_backfill_due_keeps_untried_archive_pending_entries():
+    entry = {
+        "doi": "10.1175/1520-0469(1974)031<0444:TMVOTE>2.0.CO;2",
+        "citekey": "Stone1974Meridional",
+        "archive_state": "pending",
+        "last_attempt_at": "2026-12-11T08:41:39Z",
+        "tried": [],
+    }
+
+    assert pdf_backlog_server._backfill_entry_due(
+        entry,
+        now=1_800_000_000.0,
+    ) is True
+
+
+def test_backfill_due_skips_archive_pending_after_publisher_try():
+    entry = {
+        "doi": "10.1038/315207a0",
+        "citekey": "Farman1985Large",
+        "archive_state": "pending",
+        "last_attempt_at": "2026-07-01T00:00:00Z",
+        "tried": ["nature-articles-pdf"],
+    }
+
+    assert pdf_backlog_server._backfill_entry_due(
+        entry,
+        now=1_800_000_000.0,
+    ) is False
+
+
+def test_next_backfill_entry_prefers_untried_over_older_failures():
+    entries = [
+        {
+            "doi": "10.1038/old-failure",
+            "citekey": "Old1984Paper",
+            "last_attempt_at": "2026-07-05T20:00:00Z",
+            "tried": ["sciencedirect-pdfft"],
+        },
+        {
+            "doi": "10.1175/1520-0469(1974)031<0444:TMVOTE>2.0.CO;2",
+            "citekey": "Stone1974Meridional",
+            "last_attempt_at": "2026-12-11T08:41:39Z",
+            "tried": [],
+        },
+    ]
+
+    selected = pdf_backlog_server._next_backfill_entry(
+        entries,
+        now=1_783_800_000.0,
+    )
+
+    assert selected["citekey"] == "Stone1974Meridional"
+
+
 def test_backfill_due_skips_deterministic_no_candidate_entries():
     entry = {
         "doi": "10.5408/17-249.1",

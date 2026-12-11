@@ -25,11 +25,10 @@ Accepted identifiers (the worker normalizes them to a DOI):
 3. **Dedup** against glean (fast path via glean's SQLite index → completes in <1 second for known DOIs).
 4. **Add** through glean (the worker shells out to `glean add --quiet`).
 5. **Clean up fields**: clear the abstract; strip bogus single-integer page values (e.g. `0`, `5`).
-6. **Fetch PDF** via headless Chromium. Coverage:
-   - AMS journals (xml→pdf swap): works.
-   - Open-access publishers without bot protection: usually works.
+6. **Fetch PDF**. Public publisher URLs (AMS xml→pdf, Copernicus, arXiv, many Unpaywall publishedVersion links) are fetched with a cheap HTTP GET. Chromium is only the fallback for cookie/WAF walls.
+   - AMS journals: DOI-only adds resolve the `.xml` landing URL and swap to `.pdf`.
+   - Open-access publishers without bot protection: usually work on the direct GET.
    - Cloudflare-protected (Wiley, PNAS, Nature, etc.): blocked. Worker logs `PDF NOT FETCHED`; attach manually afterward via `glean attach <citekey> <path>` if needed.
-   - For an `--add` invocation specifically, the AMS xml→pdf swap path is **not exercised** (it requires the AMS landing URL, which the email flow has but `--add` doesn't). AMS adds via this skill will fall through to "fetch manually".
 7. **Supersession check**: if the new entry looks like the journal version of an existing preprint in the library (or vice versa), merge in place to preserve any user-attached notes / citekey / PDF.
 8. **Regenerate** the local, git-ignored `library_publishers.md` if any paper was added this run.
 
