@@ -33,7 +33,7 @@ BACKEND_BASE = os.environ.get(
 ).rstrip("/")
 
 TICK_S = int(os.environ.get("PAPER_INTAKE_ARCHIVE_TICK_S", "60"))
-ALLOWED_HOSTS = {"mini"}
+ALLOWED_HOSTS = {"mini", "fractus"}  # fractus = mini after the cloud-name rename
 
 
 def _hostname() -> str:

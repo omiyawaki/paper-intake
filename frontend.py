@@ -49,7 +49,8 @@ MAX_UPLOAD_BYTES = 200 * 1024 * 1024   # 200 MB — local-save headroom
 INTAKE_DIR = Path.home() / 'Documents' / 'glean' / 'intake'
 LOG_PATH = Path.home() / 'Library' / 'Logs' / 'paper-intake-frontend.log'
 
-BACKEND_BASE = 'http://mini.tail5169ee.ts.net:8765'
+# Tailnet IP of mini/fractus: stable across the cloud-name rename.
+BACKEND_BASE = os.environ.get('PAPER_INTAKE_BACKEND_BASE', 'http://100.87.52.13:8765').rstrip('/')
 BACKEND_API_URL = f'{BACKEND_BASE}/api/backlog'
 BACKEND_HEALTH_URL = f'{BACKEND_BASE}/health'
 BACKEND_FETCH_TIMEOUT_S = 4
