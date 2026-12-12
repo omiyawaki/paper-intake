@@ -5,7 +5,8 @@
 # The mini backend owns publisher, archive, queue, and digest roles.
 set -e
 
-DEST="mini.tail5169ee.ts.net:tools/paper_intake/"
+# Tailnet IP of mini/fractus (stable across the cloud-name rename).
+DEST="$(printenv PAPER_INTAKE_DEPLOY_DEST || echo 100.87.52.13:tools/paper_intake/)"
 SRC="$(dirname "$0")/"
 
 rsync -av \

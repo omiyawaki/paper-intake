@@ -60,7 +60,7 @@ for SKILL_BASE in "$HOME/.claude" "$HOME/.grok" "$HOME/.cursor"; do
     fi
 done
 
-if ! is_host_in "$HOST" mini work mm mb; then
+if ! is_host_in "$HOST" mini fractus work mm mb; then
     echo "Warning: host '$HOST' has no paper_intake LaunchAgent role."
     exit 0
 fi
@@ -90,7 +90,7 @@ if ! "$HOME/tools/bringup/bin/check-python-runtime-migration" --privacy-probe-on
 fi
 
 # 2) LaunchAgents by host role.
-if is_host_in "$HOST" mini; then
+if is_host_in "$HOST" mini fractus; then
     # mini owns every backend role. Its residential network can use the
     # publisher/OA path and the archive lane.
     disable_label com.miyawaki.paper-intake-frontend

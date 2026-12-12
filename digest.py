@@ -33,10 +33,11 @@ import pdf_backlog
 import retry_queue
 
 # Digest emails may be read on any machine, so link to mini's Tailnet
-# address rather than the colocated loopback endpoint.
+# address rather than the colocated loopback endpoint. The tailnet IP is used
+# (not the MagicDNS name) so the link survives the mini -> fractus rename.
 BACKLOG_URL = os.environ.get(
     'PAPER_INTAKE_BACKLOG_URL',
-    'http://mini.tail5169ee.ts.net:8765/',
+    'http://100.87.52.13:8765/',
 )
 
 MAIL_TO = 'omiyawaki@icloud.com'
