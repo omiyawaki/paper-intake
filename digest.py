@@ -32,7 +32,7 @@ import digest_state
 import pdf_backlog
 import retry_queue
 
-# Digest emails may be read on any machine, so link to mini's Tailnet
+# Digest emails may be read on any machine, so link to fractus's Tailnet
 # address rather than the colocated loopback endpoint. The tailnet IP is used
 # (not the MagicDNS name) so the link survives the mini -> fractus rename.
 BACKLOG_URL = os.environ.get(

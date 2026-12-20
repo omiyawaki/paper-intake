@@ -848,7 +848,7 @@ def _start_state_watcher(on_state_change=None) -> None:
 # The backlog is supposed to drain itself: records synthesized from the
 # glean index and durable entries in pdf_backlog.json both get a chance
 # at automated Version-of-Record PDF fetches. That work belongs on the
-# always-on mini backend, not on whichever Mac happens to have the
+# always-on fractus backend, not on whichever Mac happens to have the
 # Glean app open. The loop below polls the backlog every
 # BACKFILL_TICK_S, picks up any DOI-bearing entry that hasn't been
 # retried in the last BACKFILL_RETRY_S seconds, and runs
@@ -1875,7 +1875,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json(200, {'ok': True, 'author': author,
                                     'newly_dismissed': ok})
         if self.path == '/api/archive-attempt':
-            # Mini archive worker reports a try. JSON body preferred;
+            # Fractus archive worker reports a try. JSON body preferred;
             # form-encoded also accepted for simple curl debugging.
             ctype = (self.headers.get('Content-Type') or '').lower()
             length = int(self.headers.get('Content-Length') or 0)
