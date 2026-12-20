@@ -498,7 +498,7 @@ def reconcile() -> int:
     return removed
 
 
-# ---------- archive routing (mini Sci-Hub / LibGen / Anna's Archive) ----------
+# ---------- archive routing (fractus Sci-Hub / LibGen / Anna's Archive) ----------
 
 
 def _citekey_year(citekey: str) -> Optional[int]:
@@ -828,7 +828,7 @@ def record_archive_attempt(
 def _archive_due(entry: dict, *, now: Optional[float] = None) -> bool:
     state = entry.get('archive_state') or ''
     if state == 'pending':
-        # Fresh handoffs are immediately due for the mini worker.
+        # Fresh handoffs are immediately due for the fractus worker.
         return True
     if state == 'failed':
         last = entry.get('archive_last_attempt_at') or ''

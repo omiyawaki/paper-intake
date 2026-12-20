@@ -1,8 +1,8 @@
 #!/bin/bash
-# Deploy paper_intake source to the canonical backend host (mini).
+# Deploy paper_intake source to the canonical backend host (fractus).
 # Only syncs code + config. Never touches runtime state, logs, or lock files.
 #
-# The mini backend owns publisher, archive, queue, and digest roles.
+# The fractus backend owns publisher, archive, queue, and digest roles.
 set -e
 
 # Tailnet IP of mini/fractus (stable across the cloud-name rename).

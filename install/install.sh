@@ -3,12 +3,12 @@
 # Run from the repo root: ./install/install.sh
 #
 # Layout:
-#   install/                  mini backend poller plist
-#   install/mini/             remaining mini backend plists
+#   install/                  fractus backend poller plist
+#   install/mini/             remaining fractus backend plists
 #   install/mb/               legacy local-frontend plists for mb only
 #   install/skills/add-paper/ Claude Code skill (cross-machine)
 #
-# Dispatch is by LocalHostName. mini owns publisher, archive, queue, inbox,
+# Dispatch is by LocalHostName. fractus owns publisher, archive, queue, inbox,
 # and digest roles. The retired work/mm branch only removes old jobs.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -91,7 +91,7 @@ fi
 
 # 2) LaunchAgents by host role.
 if is_host_in "$HOST" mini fractus; then
-    # mini owns every backend role. Its residential network can use the
+    # fractus owns every backend role. Its residential network can use the
     # publisher/OA path and the archive lane.
     disable_label com.miyawaki.paper-intake-frontend
     for f in "$HERE"/*.plist "$HERE/mini"/*.plist; do

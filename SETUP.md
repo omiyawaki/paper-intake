@@ -1,6 +1,6 @@
 # Paper intake workflow — setup
 
-`mini` is the sole backend. It runs the poller, publisher and open-access
+`fractus` is the sole backend. It runs the poller, publisher and open-access
 retrieval, backlog server, digest, inbox watcher, and archive worker. The
 Documents-based Glean library remains the source of truth.
 
@@ -47,19 +47,19 @@ Two intake sources, one downstream pipeline:
 
 `install/install.sh` dispatches by `LocalHostName`:
 
-- `mini`: installs every backend LaunchAgent.
+- `fractus`: installs every backend LaunchAgent.
 - `work` or `mm`: removes and disables every retired backend job.
 - `mb`: keeps the legacy local frontend role if that machine name is used.
 
 ### Archive lane
 
-After deploying on mini:
+After deploying on fractus:
 
 ```bash
 paper-intake migrate_archive_pending.py   # route existing pile
 # restart backlog server launchd so /api/archive-queue is live
 
-./install/install.sh   # installs all mini backend jobs
+./install/install.sh   # installs all fractus backend jobs
 paper-intake archive_worker.py --dry-run
 paper-intake archive_worker.py --once
 tail -f ~/Library/Logs/paper-intake-archive-worker.stdout.log
@@ -67,7 +67,7 @@ tail -f ~/Library/Logs/paper-intake-archive-worker.stdout.log
 
 Queue API: `GET http://127.0.0.1:8765/api/archive-queue`
 
-The installed mini launchd job (`com.miyawaki.paperintake.plist`) runs
+The installed fractus launchd job (`com.miyawaki.paperintake.plist`) runs
 `custom_poller.py --tick` every 5 minutes. The poller:
 
 1. Reads `feeds.json` (your list of journal RSS/Atom feed URLs + display names).
@@ -126,7 +126,7 @@ the actual launchd context with:
 ~/tools/bringup/bin/check-python-runtime-migration --launchd-privacy-probe
 ```
 
-## Scholar alerts: IMAP setup (one-time on mini)
+## Scholar alerts: IMAP setup (one-time on fractus)
 
 Scholar alert intake polls iCloud directly via IMAP. Mail.app does not need to be open or even installed.
 
@@ -145,9 +145,9 @@ The launchd polling job runs `worker.py --scan` (via `custom_poller.py --tick`) 
 
 ## Day-to-day use
 
-### The mini poller runs automatically
+### The fractus poller runs automatically
 
-The launchd job ticks every 5 minutes on `mini` and handles both RSS and Scholar alerts. Watch `worker.log` and `custom_poller.log` there for activity.
+The launchd job ticks every 5 minutes on `fractus` and handles both RSS and Scholar alerts. Watch `worker.log` and `custom_poller.log` there for activity.
 
 ### Manual catch-up of Scholar alerts
 ```bash

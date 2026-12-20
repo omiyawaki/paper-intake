@@ -124,7 +124,7 @@ def fetch_author_proposals() -> tuple[dict, str]:
 
 # ---------- HTML ----------
 
-# Styling + JS duplicated from mini's pdf_backlog_server.py so the two
+# Styling + JS duplicated from fractus's pdf_backlog_server.py so the two
 # pages feel identical. If we ever factor them into a shared module,
 # both servers should import from it.
 THEME_CSS = """
@@ -604,7 +604,7 @@ DROP_JS = """
       } catch (_) { /* keep current phase, retry */ }
 
       if (st) {
-        // Terminal: mini parked it in unmatched/. Stop polling, leave
+        // Terminal: fractus parked it in unmatched/. Stop polling, leave
         // the message visible so the user can drop on a specific entry.
         if (st.in_backend_unmatched) {
           setProgress(progressEl, 100,
@@ -612,13 +612,13 @@ DROP_JS = """
             'specific entry below to force-attach.', 'err');
           return;
         }
-        // Backend processing: file is on mini but not yet moved.
+        // Backend processing: file is on fractus but not yet moved.
         if (st.in_backend_intake && lastPhase !== 'processing') {
           setProgress(progressEl, 100,
             'Synced to mini — extracting DOI + attaching…', 'indeterminate');
           lastPhase = 'processing';
         }
-        // Terminal: file vanished from both mb and mini intake. Use the
+        // Terminal: file vanished from both mb and fractus intake. Use the
         // backlog count as the tiebreaker between "attached" and
         // "removed for some other reason."
         if (!st.in_mb_intake && !st.in_backend_intake && !st.in_backend_unmatched) {
@@ -636,7 +636,7 @@ DROP_JS = """
             return;
           }
           // File is gone but backlog didn't shrink. Likely a race —
-          // the watcher consumed the file but mini has not yet propagated
+          // the watcher consumed the file but fractus has not yet propagated
           // the JSON write iCloud-wise. Wait one more tick.
         }
       }
@@ -1272,7 +1272,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._json(502, {'ok': False, 'error': err})
             self._json(200, d)
         elif self.path.startswith('/api/intake-status'):
-            # Combine local intake state with mini's intake, unmatched, and
+            # Combine local intake state with fractus's intake, unmatched, and
             # backlog state.
             from urllib.parse import urlparse as _urlparse, parse_qs as _qs
             qs = _qs(_urlparse(self.path).query)
@@ -1305,7 +1305,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         cached = _cached_operation_response(self.headers.get(OPERATION_ID_HEADER))
         if cached is not None:
             return self._json(cached[0], cached[1])
-        # Proxy review-queue + author actions to mini. The Add path may
+        # Proxy review-queue + author actions to fractus. The Add path may
         # take tens of seconds (CrossRef + PDF fetch); the others are
         # instant. One unified proxy block handles all four.
         if self.path in ('/api/review/add', '/api/review/skip',
@@ -1385,7 +1385,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json(500, {'ok': False, 'error': 'write_failed', 'detail': str(e)})
 
         # Per-entry drop sends a citekey hint. Stash it in a sidecar so
-        # mini's watcher knows to skip DOI extraction and force-attach to
+        # fractus's watcher knows to skip DOI extraction and force-attach to
         # the user-chosen record. Write the sidecar BEFORE the PDF so
         # the watcher always sees both at once (filename ordering
         # ensures the .citekey lands in the same iCloud sync window).
