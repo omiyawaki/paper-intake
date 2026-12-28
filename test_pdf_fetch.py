@@ -276,6 +276,106 @@ def test_fetch_pdf_skips_direct_get_for_via_download(monkeypatch, tmp_path):
     assert calls == ["sciencedirect-pdfft"]
 
 
+def test_fetch_pdf_continues_to_open_access_when_chromium_cannot_launch(
+    monkeypatch, tmp_path
+):
+    import time
+
+    publisher = pdf_fetch.Candidate(
+        "wiley-pdfdirect",
+        "https://agupubs.onlinelibrary.wiley.com/doi/10.1029/example",
+        "https://agupubs.onlinelibrary.wiley.com/doi/pdfdirect/10.1029/example",
+    )
+    oa = pdf_fetch.Candidate(
+        "unpaywall-repository",
+        "https://example.test/landing",
+        "https://example.test/paper.pdf",
+    )
+    monkeypatch.setattr(
+        pdf_fetch, "_publisher_pattern_candidates", lambda *_, **__: [publisher]
+    )
+    monkeypatch.setattr(pdf_fetch, "_index_oa_candidates", lambda *_, **__: [oa])
+    pdf = b"%PDF-1.4\n" + b"x" * 20_000
+
+    def direct(url, timeout=None):
+        if url == oa.pdf_url:
+            return pdf
+        return None
+
+    monkeypatch.setattr(pdf_fetch, "_direct_get_pdf", direct)
+    sleeps = []
+    monkeypatch.setattr(time, "sleep", lambda _seconds: sleeps.append(_seconds))
+    calls = []
+
+    class BrokenFetcher:
+        def try_candidate(self, c, *, landing_wait_ms, timeout_ms):
+            calls.append(c.label)
+            raise RuntimeError(
+                "error while loading shared libraries: libnspr4.so: "
+                "cannot open shared object file\nBrowser logs:\n" + ("x" * 500)
+            )
+
+        def close(self):
+            return None
+
+    result = pdf_fetch.fetch_pdf(
+        "10.1029/example",
+        publisher.landing_url,
+        "Zonally averaged macroclimate",
+        fetcher=BrokenFetcher(),
+        dir_path=str(tmp_path),
+    )
+
+    assert result.filename == "Zonally averaged macroclimate.pdf"
+    assert result.candidate_label == "unpaywall-repository"
+    assert result.reason == ""
+    assert calls == ["wiley-pdfdirect"]
+    assert sleeps == []
+
+
+def test_fetch_pdf_reports_a_short_reason_when_chromium_cannot_launch(
+    monkeypatch, tmp_path
+):
+    import time
+
+    publisher = pdf_fetch.Candidate(
+        "wiley-pdf",
+        "https://onlinelibrary.wiley.com/doi/10.1002/example",
+        "https://onlinelibrary.wiley.com/doi/pdf/10.1002/example",
+    )
+    monkeypatch.setattr(
+        pdf_fetch, "_publisher_pattern_candidates", lambda *_, **__: [publisher]
+    )
+    monkeypatch.setattr(pdf_fetch, "_index_oa_candidates", lambda *_, **__: [])
+    monkeypatch.setattr(pdf_fetch, "_direct_get_pdf", lambda *_, **__: None)
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+
+    class BrokenFetcher:
+        def try_candidate(self, *_args, **_kwargs):
+            raise RuntimeError(
+                "error while loading shared libraries: libnspr4.so: "
+                "cannot open shared object file"
+            )
+
+        def close(self):
+            return None
+
+    result = pdf_fetch.fetch_pdf(
+        "10.1002/example",
+        publisher.landing_url,
+        "Example",
+        fetcher=BrokenFetcher(),
+        dir_path=str(tmp_path),
+    )
+
+    assert result.filename is None
+    assert result.reason == (
+        "all candidates failed; "
+        "chromium is missing system libraries or its browser binary"
+    )
+    assert "Browser logs" not in result.reason
+
+
 def test_direct_get_pdf_rejects_html(monkeypatch):
     class FakeResponse:
         headers = {"content-type": "text/html", "content-length": "100"}

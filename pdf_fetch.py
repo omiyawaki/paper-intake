@@ -596,6 +596,22 @@ def _looks_like_pdf_bytes(body: bytes) -> bool:
     return bool(body) and body[:5].startswith(b'%PDF-') and len(body) >= 20_000
 
 
+def _browser_failure_reason(exc: BaseException) -> str:
+    """One line for a browser that never started or died mid-fetch."""
+    text = str(exc)
+    if (
+        "shared libraries" in text
+        or "libnspr4" in text
+        or "libnss3" in text
+        or "Executable doesn't exist" in text
+    ):
+        return "chromium is missing system libraries or its browser binary"
+    first = text.splitlines()[0].strip() if text.strip() else exc.__class__.__name__
+    if len(first) > 160:
+        first = first[:157] + "..."
+    return f"browser: {first}"
+
+
 def _direct_get_pdf(url: str, timeout: Optional[float] = None) -> Optional[bytes]:
     """Browser-UA GET with no cookies. Returns PDF bytes, else None.
 
@@ -719,6 +735,24 @@ def fetch_pdf(doi: str, publisher_url: str, title: str,
     landing_wait_ms = _landing_wait_ms()
     direct_timeout_s = _direct_get_timeout_s()
     seen_pdf_urls: set[str] = set()
+    browser_failure = ""
+
+    def browser_pdf(c: Candidate) -> Optional[bytes]:
+        nonlocal browser_failure
+        if browser_failure:
+            return None
+        try:
+            return f.try_candidate(
+                c,
+                landing_wait_ms=landing_wait_ms,
+                timeout_ms=timeout_ms,
+            )
+        except Exception as exc:
+            # A missing libnspr4 used to raise out of fetch_pdf, which
+            # skipped every later candidate, including Unpaywall, and
+            # left glean with a multi-page Playwright traceback.
+            browser_failure = _browser_failure_reason(exc)
+            return None
 
     def try_one(c: Candidate) -> Optional[bytes]:
         if c.pdf_url in seen_pdf_urls:
@@ -729,23 +763,16 @@ def fetch_pdf(doi: str, publisher_url: str, title: str,
         if not c.via_download:
             body = _direct_get_pdf(c.pdf_url, timeout=direct_timeout_s)
         if not body:
-            body = f.try_candidate(
-                c,
-                landing_wait_ms=landing_wait_ms,
-                timeout_ms=timeout_ms,
-            )
-        if not body:
+            body = browser_pdf(c)
+        if not body and not browser_failure:
             # One retry after a short pause — many CDN failures clear
             # within a few seconds (rate-limit windows, WAF cookies).
+            # A browser that cannot launch will not recover in that pause.
             time.sleep(3)
             if not c.via_download:
                 body = _direct_get_pdf(c.pdf_url, timeout=direct_timeout_s)
             if not body:
-                body = f.try_candidate(
-                    c,
-                    landing_wait_ms=landing_wait_ms,
-                    timeout_ms=timeout_ms,
-                )
+                body = browser_pdf(c)
         return body
 
     try:
@@ -765,7 +792,10 @@ def fetch_pdf(doi: str, publisher_url: str, title: str,
     finally:
         if owned:
             f.close()
-    return FetchResult(None, None, tried, 'all candidates failed')
+    reason = 'all candidates failed'
+    if browser_failure:
+        reason = f'{reason}; {browser_failure}'
+    return FetchResult(None, None, tried, reason)
 
 
 # ---------- CLI (smoke test) ----------

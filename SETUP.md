@@ -115,6 +115,14 @@ The default CLI is `grok`. Use `--cli claude` if you have Claude installed and p
 ~/tools/bringup/python-env/.pixi/envs/tools/bin/python -m playwright install chromium
 ```
 
+On Linux, the browser binary also needs the system libraries Playwright
+lists. Without them Chromium dies at launch with `libnspr4.so: cannot open
+shared object file` and the PDF fallback never runs:
+
+```bash
+python -m playwright install-deps chromium
+```
+
 Paper Intake, Playwright, feedparser, Glean, and their dependencies stay in the
 locked Pixi `tools` environment. LaunchAgents run that interpreter directly
 through the signed `~/Applications/ToolsPythonRunner.app`, which supplies a

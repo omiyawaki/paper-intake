@@ -111,6 +111,7 @@ echo
 echo "Done. Next steps:"
 echo "  - ~/tools/bringup/bin/setup-python-env.sh"
 echo "  - ~/tools/bringup/python-env/.pixi/envs/tools/bin/python -m playwright install chromium"
+echo "  - on Linux: python -m playwright install-deps chromium"
 echo "  - generate an app-specific password at appleid.apple.com and:"
 echo "      security add-generic-password -s paper_intake.imap \\"
 echo "          -a omiyawaki@icloud.com -w 'xxxx-xxxx-xxxx-xxxx' -U"
