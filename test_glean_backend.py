@@ -69,6 +69,8 @@ def test_glean_subprocess_env_does_not_graft_site_packages():
 @pytest.fixture
 def tmp_library(tmp_path, monkeypatch):
     """Build a fresh library from glean's fixture YAMLs + a populated SQLite index."""
+    if not FIXTURES.is_dir():
+        pytest.skip(f"glean fixtures not present at {FIXTURES}")
     lib_root = tmp_path / "lib"
     shutil.copytree(FIXTURES, lib_root)
     idx_path = tmp_path / "index.sqlite"

@@ -21,6 +21,7 @@ from typing import Optional
 from relevance_filter import PaperMeta, Verdict
 import review_queue
 from glean_backend import GLEAN_RUNNER
+from io_lock import exclusive_file_lock
 
 TOOL_DIR = os.path.dirname(os.path.abspath(__file__))
 WORKER_PATH = os.path.join(TOOL_DIR, 'worker.py')
@@ -84,44 +85,45 @@ def route_maybe(meta: PaperMeta, verdict: Verdict, link: str = ""):
     old_queue_path = review_queue.QUEUE_PATH
     review_queue.QUEUE_PATH = queue_path
     try:
-        queued_dois = {
-            review_queue.canonicalize_doi(entry.get('doi', ''))
-            for entry in review_queue.parse()
-        }
-        if canonical and canonical in queued_dois:
-            sys.stderr.write(
-                f'[{_ts()}] NOT QUEUED already-queued: '
-                f'{meta.doi or "(no doi)"} — {meta.title[:60]}\n'
+        with exclusive_file_lock(queue_path):
+            queued_dois = {
+                review_queue.canonicalize_doi(entry.get('doi', ''))
+                for entry in review_queue.parse()
+            }
+            if canonical and canonical in queued_dois:
+                sys.stderr.write(
+                    f'[{_ts()}] NOT QUEUED already-queued: '
+                    f'{meta.doi or "(no doi)"} — {meta.title[:60]}\n'
+                )
+                return False
+            if canonical and canonical in review_queue._load_decision_dois():
+                sys.stderr.write(
+                    f'[{_ts()}] NOT QUEUED already-decided: '
+                    f'{meta.doi or "(no doi)"} — {meta.title[:60]}\n'
+                )
+                return False
+            if canonical and canonical in review_queue._load_library_dois():
+                sys.stderr.write(
+                    f'[{_ts()}] NOT QUEUED already-library: '
+                    f'{meta.doi or "(no doi)"} — {meta.title[:60]}\n'
+                )
+                return False
+
+            ts = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
+            url = link or ''
+            entry = (
+                f'\n## {meta.title}\n\n'
+                f'- **DOI**: `{meta.doi}` — <{url}>\n'
+                f'- **Authors**: {meta.authors[:200]}\n'
+                f'- **Journal**: {meta.journal}\n'
+                f'- **Verdict**: maybe ({verdict.confidence}) — {ts}\n'
+                f'- **Reasoning**: {verdict.reason}\n'
+                f'\nTo accept: `paper-intake add "{meta.doi}"`\n'
             )
-            return False
-        if canonical and canonical in review_queue._load_decision_dois():
-            sys.stderr.write(
-                f'[{_ts()}] NOT QUEUED already-decided: '
-                f'{meta.doi or "(no doi)"} — {meta.title[:60]}\n'
-            )
-            return False
-        if canonical and canonical in review_queue._load_library_dois():
-            sys.stderr.write(
-                f'[{_ts()}] NOT QUEUED already-library: '
-                f'{meta.doi or "(no doi)"} — {meta.title[:60]}\n'
-            )
-            return False
+            with open(REVIEW_QUEUE_PATH, 'a') as f:
+                f.write(entry)
     finally:
         review_queue.QUEUE_PATH = old_queue_path
-
-    ts = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
-    url = link or ''
-    entry = (
-        f'\n## {meta.title}\n\n'
-        f'- **DOI**: `{meta.doi}` — <{url}>\n'
-        f'- **Authors**: {meta.authors[:200]}\n'
-        f'- **Journal**: {meta.journal}\n'
-        f'- **Verdict**: maybe ({verdict.confidence}) — {ts}\n'
-        f'- **Reasoning**: {verdict.reason}\n'
-        f'\nTo accept: `paper-intake add "{meta.doi}"`\n'
-    )
-    with open(REVIEW_QUEUE_PATH, 'a') as f:
-        f.write(entry)
     sys.stderr.write(
         f'[{_ts()}] QUEUED for review: {meta.doi or "(no doi)"} — {meta.title[:60]}\n'
     )

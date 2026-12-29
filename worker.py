@@ -12,6 +12,7 @@ handled cleanly (added / already present / skipped as preprint or abstract).
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -29,6 +30,7 @@ from resolver import (
     is_preprint_doi, crossref_metadata, normalize_identifier, verify_doi,
     investigate_doi, blacklisted_work_type_reason,
 )
+from io_lock import KeyedLocks
 from pdf_fetch import PdfFetcher, fetch_pdf, resolve_ams_landing_url
 from supersession import (
     evaluate_pair, last_names, SupersessionVerdict,
@@ -40,6 +42,8 @@ import pdf_backlog
 
 TOOL_DIR = os.path.dirname(os.path.abspath(__file__))
 LOG_PATH = os.path.join(TOOL_DIR, 'worker.log')
+LOCK_PATH = os.path.join(TOOL_DIR, '.worker_scan.lock')
+_DOI_LOCKS = KeyedLocks()
 
 # ---------- logging ----------
 
@@ -314,6 +318,23 @@ def _process_verified_paper(paper: Paper, doi: str, method: str,
     ``run_add`` does not: an identifier the user named is written even
     when Crossref calls it a proceedings article or a book review.
     """
+    doi_lc = doi.lower()
+    with _DOI_LOCKS.locked(doi_lc):
+        return _process_verified_paper_unlocked(
+            paper, doi, method, already_added_dois, dry_run, fetcher,
+            manual_meta, apply_work_type_blacklist=apply_work_type_blacklist,
+        )
+
+
+def _process_verified_paper_unlocked(
+    paper: Paper, doi: str, method: str,
+    already_added_dois: set[str],
+    dry_run: bool,
+    fetcher: Optional[PdfFetcher],
+    manual_meta: Optional[dict] = None,
+    *,
+    apply_work_type_blacklist: bool = True,
+) -> PaperOutcome:
     doi_lc = doi.lower()
     type_meta = manual_meta if manual_meta is not None else crossref_metadata(doi)
     type_payload = dict(type_meta or {})
@@ -912,11 +933,40 @@ def _process_investigate_queue(already_added_dois: set[str], dry_run: bool,
     return outcomes
 
 
+def _acquire_scan_lock():
+    """Single-instance lock so overlapping launchd firings don't double-scan."""
+    fh = open(LOCK_PATH, 'w')
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fh.close()
+        return None
+    fh.write(str(os.getpid()))
+    fh.flush()
+    return fh
+
+
 def run_scan(dry_run: bool):
     """Pull Scholar alerts via IMAP from INBOX + Junk, route each through
     the intake pipeline, and move handled messages to the iCloud Deleted
     Messages folder on the server. No dependency on Mail.app or AppleScript.
     """
+    lock = _acquire_scan_lock() if not dry_run else True
+    if not lock:
+        log('SCAN: another scan is already running; exiting')
+        return
+    try:
+        _run_scan_unlocked(dry_run)
+    finally:
+        if not dry_run and lock and lock is not True:
+            try:
+                lock.close()
+                os.unlink(LOCK_PATH)
+            except Exception:
+                pass
+
+
+def _run_scan_unlocked(dry_run: bool):
     from mail_imap import fetch_unread_scholar_alerts, move_messages_to_trash
 
     try:

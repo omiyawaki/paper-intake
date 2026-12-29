@@ -27,6 +27,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from io_lock import exclusive_file_lock
+
 sys.path.insert(0, str(Path(__file__).parent))
 import pdf_backlog
 from glean_backend import GLEAN_RUNNER, glean_subprocess_env
@@ -238,6 +240,13 @@ def _delete_sidecar(pdf_path: Path) -> None:
 
 def process_pdf(path: Path) -> None:
     log(f'PROCESS {path.name}')
+    with exclusive_file_lock(path):
+        _process_pdf_unlocked(path)
+
+
+def _process_pdf_unlocked(path: Path) -> None:
+    if not path.exists():
+        return
     if not wait_settled(path):
         log(f'SKIP unsettled: {path.name}')
         return

@@ -26,6 +26,8 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
+from io_lock import atomic_replace, exclusive_file_lock
+
 TOOL_DIR = Path(__file__).parent
 DECISIONS_PATH = TOOL_DIR / 'decisions.jsonl'
 INTERESTS_CONTEXT_PATH = TOOL_DIR / 'interests_context.md'
@@ -102,9 +104,10 @@ def _save_state(state: dict) -> None:
     state['updated_at'] = datetime.now(timezone.utc).strftime(
         '%Y-%m-%dT%H:%M:%SZ'
     )
-    tmp = PROPOSALS_PATH.with_suffix('.tmp')
-    tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False))
-    tmp.replace(PROPOSALS_PATH)
+    payload = json.dumps(state, indent=2, ensure_ascii=False)
+    def writer(tmp):
+        Path(tmp).write_text(payload)
+    atomic_replace(PROPOSALS_PATH, writer)
 
 
 def _dismissed_set() -> set[str]:
@@ -169,15 +172,16 @@ def dismiss(author: str) -> bool:
     sweeps will skip them."""
     if not author:
         return False
-    state = _load_state()
-    dismissed = state.get('dismissed', [])
-    target = _normalize(author)
-    if any(_normalize(a) == target for a in dismissed):
-        return False
-    dismissed.append(author)
-    state['dismissed'] = dismissed
-    _save_state(state)
-    return True
+    with exclusive_file_lock(PROPOSALS_PATH):
+        state = _load_state()
+        dismissed = state.get('dismissed', [])
+        target = _normalize(author)
+        if any(_normalize(a) == target for a in dismissed):
+            return False
+        dismissed.append(author)
+        state['dismissed'] = dismissed
+        _save_state(state)
+        return True
 
 
 def follow(author: str) -> bool:
@@ -186,7 +190,14 @@ def follow(author: str) -> bool:
     interests_context.md. Atomic via temp + rename."""
     if not author or not INTERESTS_CONTEXT_PATH.exists():
         return False
+    with exclusive_file_lock(INTERESTS_CONTEXT_PATH):
+        return _follow_unlocked(author)
+
+
+def _follow_unlocked(author: str) -> bool:
     text = INTERESTS_CONTEXT_PATH.read_text()
+    if _normalize(author) in _existing_followed_authors():
+        return True
     section_pos = -1
     for h in _INSERT_TARGET_HEADERS:
         section_pos = text.find(h)
@@ -208,7 +219,7 @@ def follow(author: str) -> bool:
     new_section = '\n'.join(section_lines) + '\n\n'
     new_text = text[:section_pos] + new_section + text[section_end:]
 
-    tmp = INTERESTS_CONTEXT_PATH.with_suffix('.tmp')
-    tmp.write_text(new_text)
-    tmp.replace(INTERESTS_CONTEXT_PATH)
+    def writer(tmp):
+        Path(tmp).write_text(new_text)
+    atomic_replace(INTERESTS_CONTEXT_PATH, writer)
     return True

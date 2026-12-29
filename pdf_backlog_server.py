@@ -53,6 +53,7 @@ import review_queue
 import decisions as decisions_log
 import author_proposals
 from glean_backend import GLEAN_LIBRARY, GLEAN_RUNNER, glean_delete, glean_subprocess_env
+from io_lock import KeyedLocks, OnceGuard, OperationGate
 
 WORKER_PY = str(Path(__file__).parent / 'worker.py')
 REVIEW_ADD_WORKER_TIMEOUT_S = 600
@@ -1120,8 +1121,12 @@ def _start_backfill_worker() -> None:
 # ---------- HTTP ----------
 
 OPERATION_ID_HEADER = 'X-Glean-Operation-ID'
-_OPERATION_RESPONSE_CACHE: dict[str, tuple[int, dict]] = {}
-_OPERATION_CACHE_LOCK = threading.Lock()
+_OPERATION_GATE = OperationGate()
+_DOI_LOCKS = KeyedLocks()
+_CITEKEY_LOCKS = KeyedLocks()
+_ATTACH_ONCE = OnceGuard()
+# Kept as a clear() alias so existing tests can reset the gate.
+_OPERATION_RESPONSE_CACHE = _OPERATION_GATE
 
 _BACKLOG_RECONCILE_TTL_S = 5.0
 _BACKLOG_RECONCILE_LOCK = threading.Lock()
@@ -1312,14 +1317,7 @@ def _with_operation_ack(body: dict, operation_id: str | None) -> dict:
 
 
 def _cached_operation_response(operation_id: str | None) -> tuple[int, dict] | None:
-    if not operation_id:
-        return None
-    with _OPERATION_CACHE_LOCK:
-        cached = _OPERATION_RESPONSE_CACHE.get(operation_id)
-    if cached is None:
-        return None
-    status, body = cached
-    return status, dict(body)
+    return _OPERATION_GATE.peek(operation_id)
 
 
 def _remember_operation_response(
@@ -1327,10 +1325,7 @@ def _remember_operation_response(
     status: int,
     body: dict,
 ) -> None:
-    if not operation_id or status >= 500:
-        return
-    with _OPERATION_CACHE_LOCK:
-        _OPERATION_RESPONSE_CACHE[operation_id] = (status, dict(body))
+    _OPERATION_GATE.remember(operation_id, status, body)
 
 
 def _worker_add_skipped(worker_output: str) -> bool:
@@ -1682,6 +1677,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         entry from review_queue.md and log the decision."""
         if not doi:
             return {'ok': False, 'error': 'missing doi'}
+        with _DOI_LOCKS.locked(review_queue.canonicalize_doi(doi)):
+            return self._review_action_add_unlocked(
+                doi, require_queue_entry=require_queue_entry,
+            )
+
+    def _review_action_add_unlocked(self,
+                                    doi: str,
+                                    *,
+                                    require_queue_entry: bool = True) -> dict:
         # Snapshot the queue entry before mutating anything — we need
         # title + reasoning for the decisions log even after the entry
         # is gone.
@@ -1755,6 +1759,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _review_action_skip(self, doi: str) -> dict:
         if not doi:
             return {'ok': False, 'error': 'missing doi'}
+        with _DOI_LOCKS.locked(review_queue.canonicalize_doi(doi)):
+            return self._review_action_skip_unlocked(doi)
+
+    def _review_action_skip_unlocked(self, doi: str) -> dict:
         entry = _entry_for_doi(doi)
         try:
             removal = review_queue.remove_by_doi(doi)
@@ -1777,22 +1785,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not citekey:
             return {'ok': False, 'error': 'missing citekey'}
 
-        existed = (GLEAN_LIBRARY / 'records' / f'{citekey}.yaml').is_file()
-        try:
-            deleted = bool(glean_delete(citekey))
-        except Exception as e:
-            return {
-                'ok': False,
-                'error': 'delete failed',
-                'detail': str(e),
-                'citekey': citekey,
-            }
-        if existed and not deleted:
-            return {
-                'ok': False,
-                'error': 'delete failed',
-                'citekey': citekey,
-            }
+        with _CITEKEY_LOCKS.locked(citekey.lower()):
+            return self._library_action_delete_unlocked(citekey, doi, title)
+
+    def _library_action_delete_unlocked(self, citekey: str, doi: str = '',
+                                        title: str = '') -> dict:
+        record_path = GLEAN_LIBRARY / 'records' / f'{citekey}.yaml'
+        existed = record_path.is_file()
+        deleted = False
+        if existed:
+            try:
+                deleted = bool(glean_delete(citekey))
+            except Exception as e:
+                return {
+                    'ok': False,
+                    'error': 'delete failed',
+                    'detail': str(e),
+                    'citekey': citekey,
+                }
+            still_exists = record_path.is_file()
+            if not deleted and still_exists:
+                return {
+                    'ok': False,
+                    'error': 'delete failed',
+                    'citekey': citekey,
+                }
 
         removed_backlog = False
         if doi and pdf_backlog.remove(doi):
@@ -1826,9 +1843,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
         }
 
     def do_POST(self):
-        cached = _cached_operation_response(self.headers.get(OPERATION_ID_HEADER))
+        operation_id = self.headers.get(OPERATION_ID_HEADER)
+        cached = _cached_operation_response(operation_id)
         if cached is not None:
             return self._json(cached[0], cached[1])
+        owned = _OPERATION_GATE.begin(operation_id)
+        if not owned:
+            cached = _cached_operation_response(operation_id)
+            if cached is not None:
+                return self._json(cached[0], cached[1])
+            return self._json(409, {
+                'ok': False,
+                'error': 'operation_in_progress',
+            })
+        try:
+            return self._do_POST_unlocked()
+        finally:
+            _OPERATION_GATE.finish(operation_id)
+
+    def _do_POST_unlocked(self):
         if self.path == '/api/review/add':
             form = self._read_body_form()
             body = self._review_action_add(
@@ -2055,33 +2088,55 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     target_doi = entry.get('doi') or ''
                     break
 
-        ok, detail = _glean_attach(target_ck, tmp_path)
-        # On success the --move flag already deleted the temp file; on
-        # failure we tidy up ourselves so /tmp doesn't accumulate.
-        if not ok:
-            self._log_event(f'result=attach_failed citekey={target_ck} detail={detail!r}')
-            try: tmp_path.unlink()
-            except Exception: pass
-            return self._json(200, {'ok': False, 'error': 'attach_failed',
-                                    'detail': detail, 'citekey': target_ck})
-        self._log_event(f'result=ok citekey={target_ck} doi={target_doi}')
+        attach_key = (
+            f'{target_ck.lower()}:'
+            f'{hashlib.sha256(file_bytes).hexdigest()}'
+        )
+        with _CITEKEY_LOCKS.locked(target_ck.lower()):
+            if not _ATTACH_ONCE.claim(attach_key):
+                try:
+                    tmp_path.unlink()
+                except Exception:
+                    pass
+                return self._json(200, {
+                    'ok': True,
+                    'citekey': target_ck,
+                    'doi': target_doi,
+                    'extracted_doi': extracted_doi,
+                    'detail': 'already_attached',
+                })
+            ok, detail = _glean_attach(target_ck, tmp_path)
+            # On success the --move flag already deleted the temp file; on
+            # failure we tidy up ourselves so /tmp doesn't accumulate.
+            if not ok:
+                _ATTACH_ONCE.release(attach_key)
+                self._log_event(
+                    f'result=attach_failed citekey={target_ck} detail={detail!r}'
+                )
+                try:
+                    tmp_path.unlink()
+                except Exception:
+                    pass
+                return self._json(200, {'ok': False, 'error': 'attach_failed',
+                                        'detail': detail, 'citekey': target_ck})
+            self._log_event(f'result=ok citekey={target_ck} doi={target_doi}')
 
-        # Drop the entry from the backlog. Match by DOI if we have it,
-        # else by citekey scan.
-        if target_doi:
-            pdf_backlog.remove(target_doi)
-        else:
-            data = pdf_backlog._load()
-            for k, entry in list(data.items()):
-                if (entry.get('citekey') or '').lower() == target_ck.lower():
-                    pdf_backlog.remove(entry.get('doi') or k)
-                    break
+            # Drop the entry from the backlog. Match by DOI if we have it,
+            # else by citekey scan.
+            if target_doi:
+                pdf_backlog.remove(target_doi)
+            else:
+                data = pdf_backlog._load()
+                for k, entry in list(data.items()):
+                    if (entry.get('citekey') or '').lower() == target_ck.lower():
+                        pdf_backlog.remove(entry.get('doi') or k)
+                        break
 
-        return self._json(200, {'ok': True,
-                                'citekey': target_ck,
-                                'doi': target_doi,
-                                'extracted_doi': extracted_doi,
-                                'detail': detail})
+            return self._json(200, {'ok': True,
+                                    'citekey': target_ck,
+                                    'doi': target_doi,
+                                    'extracted_doi': extracted_doi,
+                                    'detail': detail})
 
     def log_message(self, fmt, *args):
         # Log everything except HEALTH probes and 200 on "/" (renders),

@@ -47,6 +47,8 @@ import time
 from dataclasses import dataclass, asdict
 from typing import Optional
 
+from io_lock import atomic_replace, exclusive_file_lock
+
 TOOL_DIR = os.path.dirname(os.path.abspath(__file__))
 QUEUE_PATH = os.path.join(TOOL_DIR, 'pending_verify.json')
 INVESTIGATE_PATH = os.path.join(TOOL_DIR, 'pending_verify_investigate.json')
@@ -107,10 +109,10 @@ def _load(path: str) -> dict:
 
 
 def _save(path: str, data: dict):
-    tmp = path + '.tmp'
-    with open(tmp, 'w') as f:
-        json.dump(data, f, indent=2, sort_keys=True)
-    os.replace(tmp, path)
+    def writer(tmp):
+        with open(tmp, 'w') as f:
+            json.dump(data, f, indent=2, sort_keys=True)
+    atomic_replace(path, writer)
 
 
 def _key(message_id: str, doi: str) -> str:
@@ -142,24 +144,25 @@ def enqueue(message_id: str, doi: str, method: str,
             reason: str = '') -> QueueEntry:
     """Add a paper to the retry queue. Idempotent on (message_id, doi)."""
     now = time.time()
-    q = _load(QUEUE_PATH)
-    key = _key(message_id, doi)
-    if key in q:
-        q[key]['last_reason'] = reason
+    with exclusive_file_lock(QUEUE_PATH):
+        q = _load(QUEUE_PATH)
+        key = _key(message_id, doi)
+        if key in q:
+            q[key]['last_reason'] = reason
+            _save(QUEUE_PATH, q)
+            return QueueEntry(**q[key])
+        entry = QueueEntry(
+            message_id=message_id, doi=doi, method=method,
+            title=title, authors_line=authors_line,
+            publisher_url=publisher_url, alert_author=alert_author,
+            subject=subject,
+            first_seen=now, last_retry=now,
+            next_retry=now + RETRY_DELAYS_S[0],
+            retry_count=0, last_reason=reason,
+        )
+        q[key] = asdict(entry)
         _save(QUEUE_PATH, q)
-        return QueueEntry(**q[key])
-    entry = QueueEntry(
-        message_id=message_id, doi=doi, method=method,
-        title=title, authors_line=authors_line,
-        publisher_url=publisher_url, alert_author=alert_author,
-        subject=subject,
-        first_seen=now, last_retry=now,
-        next_retry=now + RETRY_DELAYS_S[0],
-        retry_count=0, last_reason=reason,
-    )
-    q[key] = asdict(entry)
-    _save(QUEUE_PATH, q)
-    return entry
+        return entry
 
 
 def due_entries(now: Optional[float] = None) -> list[QueueEntry]:
@@ -204,12 +207,13 @@ def remove(message_id: str, doi: str) -> bool:
     if anything was removed."""
     key = _key(message_id, doi)
     removed = False
-    for path in (QUEUE_PATH, INVESTIGATE_PATH, MANUAL_PATH):
-        q = _load(path)
-        if key in q:
-            del q[key]
-            _save(path, q)
-            removed = True
+    with exclusive_file_lock(QUEUE_PATH):
+        for path in (QUEUE_PATH, INVESTIGATE_PATH, MANUAL_PATH):
+            q = _load(path)
+            if key in q:
+                del q[key]
+                _save(path, q)
+                removed = True
     return removed
 
 
@@ -228,6 +232,13 @@ def reschedule_failure(message_id: str, doi: str,
     The entry is the post-update QueueEntry in every case.
     """
     now = time.time()
+    with exclusive_file_lock(QUEUE_PATH):
+        return _reschedule_failure_unlocked(message_id, doi, reason, now)
+
+
+def _reschedule_failure_unlocked(
+    message_id: str, doi: str, reason: str, now: float,
+) -> tuple[str, Optional[QueueEntry]]:
     q = _load(QUEUE_PATH)
     key = _key(message_id, doi)
     if key not in q:
@@ -271,6 +282,13 @@ def reschedule_investigate_failure(message_id: str, doi: str,
                                digest event.
     """
     now = time.time()
+    with exclusive_file_lock(QUEUE_PATH):
+        return _reschedule_investigate_unlocked(message_id, doi, reason, now)
+
+
+def _reschedule_investigate_unlocked(
+    message_id: str, doi: str, reason: str, now: float,
+) -> tuple[str, Optional[QueueEntry]]:
     inv = _load(INVESTIGATE_PATH)
     key = _key(message_id, doi)
     if key not in inv:

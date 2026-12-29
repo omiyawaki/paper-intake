@@ -18,6 +18,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+from io_lock import exclusive_file_lock
+
 TOOL_DIR = Path(__file__).parent
 DIGEST_PATH = TOOL_DIR / 'digest_events.jsonl'
 ARCHIVE_DIR = TOOL_DIR / 'digest_archive'
@@ -50,8 +52,9 @@ def append(kind: str, status: str, *,
         'alert_author': alert_author or '',
         'publisher_url': publisher_url or '',
     }
-    with open(DIGEST_PATH, 'a') as f:
-        f.write(json.dumps(rec, ensure_ascii=False) + '\n')
+    with exclusive_file_lock(DIGEST_PATH):
+        with open(DIGEST_PATH, 'a') as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + '\n')
 
 
 def read_pending() -> list[dict]:
@@ -79,6 +82,11 @@ def rotate() -> Optional[Path]:
     worker writing to DIGEST_PATH lands either in the old inode (archive)
     or the new file — never lost.
     """
+    with exclusive_file_lock(DIGEST_PATH):
+        return rotate_unlocked()
+
+
+def rotate_unlocked() -> Optional[Path]:
     if not DIGEST_PATH.exists():
         return None
     ARCHIVE_DIR.mkdir(exist_ok=True)

@@ -26,6 +26,9 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import archive_fetch
 import archive_mirrors
+from io_lock import OnceGuard
+
+_ENTRY_ONCE = OnceGuard()
 
 BACKEND_BASE = os.environ.get(
     "PAPER_INTAKE_BACKEND_BASE",
@@ -184,6 +187,10 @@ def process_entry(entry: dict, *, dry_run: bool = False) -> str:
             flush=True,
         )
         return "dry-run"
+
+    claim_key = (doi or citekey or tag).lower()
+    if not _ENTRY_ONCE.claim(claim_key):
+        return "duplicate"
 
     print(
         f"[archive] fetching {tag} form={form} lane={lane} year={year}",

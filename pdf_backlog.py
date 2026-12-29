@@ -27,6 +27,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+from io_lock import atomic_replace, exclusive_file_lock
+
 TOOL_DIR = Path(__file__).parent
 BACKLOG_PATH = TOOL_DIR / 'pdf_backlog.json'
 
@@ -76,10 +78,10 @@ def _load() -> dict:
 
 
 def _save(data: dict) -> None:
-    tmp = BACKLOG_PATH.with_suffix('.tmp')
-    with open(tmp, 'w') as f:
-        json.dump(data, f, indent=2, ensure_ascii=False, sort_keys=True)
-    tmp.replace(BACKLOG_PATH)
+    def writer(tmp):
+        with open(tmp, 'w') as f:
+            json.dump(data, f, indent=2, ensure_ascii=False, sort_keys=True)
+    atomic_replace(BACKLOG_PATH, writer)
 
 
 def add(doi: str, *, title: str = '', citekey: str = '',
@@ -96,6 +98,23 @@ def add(doi: str, *, title: str = '', citekey: str = '',
     """
     if not doi and not citekey:
         return
+    with exclusive_file_lock(BACKLOG_PATH):
+        entry = _add_unlocked(doi, title=title, citekey=citekey, tried=tried)
+    if route_archive and entry is not None:
+        maybe_route_to_archive(
+            entry.get('doi') or '',
+            title=entry.get('title') or '',
+            citekey=entry.get('citekey') or '',
+            tried=entry.get('tried') or [],
+            year=entry.get('year'),
+            form=entry.get('form'),
+            record_type=entry.get('record_type') or '',
+            isbn=entry.get('isbn') or '',
+        )
+
+
+def _add_unlocked(doi: str, *, title: str = '', citekey: str = '',
+                  tried: Optional[list] = None) -> dict:
     data = _load()
     key = doi.lower() if doi else f"citekey:{citekey.lower()}"
     entry = data.get(key, {})
@@ -111,17 +130,7 @@ def add(doi: str, *, title: str = '', citekey: str = '',
     _enrich_entry_metadata(entry)
     data[key] = entry
     _save(data)
-    if route_archive:
-        maybe_route_to_archive(
-            entry.get('doi') or '',
-            title=entry.get('title') or '',
-            citekey=entry.get('citekey') or '',
-            tried=entry.get('tried') or [],
-            year=entry.get('year'),
-            form=entry.get('form'),
-            record_type=entry.get('record_type') or '',
-            isbn=entry.get('isbn') or '',
-        )
+    return entry
 
 
 def _entry_key(doi: str = '', citekey: str = '') -> str:
@@ -338,6 +347,11 @@ def _merge_stored_entry(indexed: dict, stored: dict) -> dict:
 def remove(identifier: str) -> bool:
     if not identifier:
         return False
+    with exclusive_file_lock(BACKLOG_PATH):
+        return _remove_unlocked(identifier)
+
+
+def _remove_unlocked(identifier: str) -> bool:
     data = _load()
     key = identifier.lower()
     citekey_key = f"citekey:{key}"
@@ -482,6 +496,11 @@ def reconcile() -> int:
     Returns the number removed. Run this on every digest so manually-
     attached PDFs fall off the list without needing explicit hooks.
     """
+    with exclusive_file_lock(BACKLOG_PATH):
+        return _reconcile_unlocked()
+
+
+def _reconcile_unlocked() -> int:
     data = _load()
     if not data:
         return 0
@@ -708,6 +727,23 @@ def mark_archive_pending(
     """Mark an existing (or new) entry as archive_pending. Returns True if set."""
     if not doi and not citekey:
         return False
+    with exclusive_file_lock(BACKLOG_PATH):
+        return _mark_archive_pending_unlocked(
+            doi, citekey=citekey, title=title, year=year, form=form,
+            record_type=record_type, isbn=isbn,
+        )
+
+
+def _mark_archive_pending_unlocked(
+    doi: str = '',
+    *,
+    citekey: str = '',
+    title: str = '',
+    year: Optional[int] = None,
+    form: str = '',
+    record_type: str = '',
+    isbn: str = '',
+) -> bool:
     data = _load()
     key = _entry_key(doi, citekey)
     if not key:
@@ -803,26 +839,27 @@ def record_archive_attempt(
     """
     if not doi and not citekey:
         return False
-    data = _load()
-    key = _entry_key(doi, citekey)
-    if not key or key not in data:
-        # Success path often already removed the entry.
-        return ok
-    entry = data[key]
-    labels = list(tried_labels or [])
-    prior = entry.get('archive_tried') or []
-    entry['archive_tried'] = sorted(set(prior) | set(labels))
-    entry['archive_last_attempt_at'] = _now()
-    entry['archive_last_error'] = (error or '') if not ok else ''
-    if ok:
-        # Attach should have removed us; if not, leave pending so reconcile
-        # can drop once the PDF is readable.
-        entry['archive_state'] = 'pending'
-    else:
-        entry['archive_state'] = 'failed'
-    data[key] = entry
-    _save(data)
-    return True
+    with exclusive_file_lock(BACKLOG_PATH):
+        data = _load()
+        key = _entry_key(doi, citekey)
+        if not key or key not in data:
+            # Success path often already removed the entry.
+            return ok
+        entry = data[key]
+        labels = list(tried_labels or [])
+        prior = entry.get('archive_tried') or []
+        entry['archive_tried'] = sorted(set(prior) | set(labels))
+        entry['archive_last_attempt_at'] = _now()
+        entry['archive_last_error'] = (error or '') if not ok else ''
+        if ok:
+            # Attach should have removed us; if not, leave pending so reconcile
+            # can drop once the PDF is readable.
+            entry['archive_state'] = 'pending'
+        else:
+            entry['archive_state'] = 'failed'
+        data[key] = entry
+        _save(data)
+        return True
 
 
 def _archive_due(entry: dict, *, now: Optional[float] = None) -> bool:
@@ -874,6 +911,11 @@ def migrate_age_eligible_to_archive() -> int:
     Used after deploy so the existing backlog drains via mini without
     waiting for another publisher miss. Returns number newly routed.
     """
+    with exclusive_file_lock(BACKLOG_PATH):
+        return _migrate_age_eligible_to_archive_unlocked()
+
+
+def _migrate_age_eligible_to_archive_unlocked() -> int:
     data = _load()
     routed = 0
     for key, entry in list(data.items()):
