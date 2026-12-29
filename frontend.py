@@ -1170,7 +1170,7 @@ def _atomic_write(dest: Path, data: bytes) -> None:
 
 OPERATION_ID_HEADER = 'X-Glean-Operation-ID'
 _OPERATION_GATE = OperationGate()
-_INTAKE_LOCKS = KeyedLocks()
+_INTAKE_LOCKS = KeyedLocks(prefix='intake')
 _OPERATION_RESPONSE_CACHE = _OPERATION_GATE
 
 

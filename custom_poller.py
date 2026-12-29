@@ -15,7 +15,6 @@ or run the poller and it will error with guidance).
 from __future__ import annotations
 
 import argparse
-import fcntl
 import json
 import os
 import re
@@ -32,7 +31,7 @@ from cadence import (
     cadence_from_timestamps, humanize,
     DEFAULT_MIN, DEFAULT_MAX, DEFAULT_FALLBACK,
 )
-from io_lock import OnceGuard, atomic_replace
+from io_lock import OnceGuard, atomic_replace, try_nonblocking_lock
 from relevance_filter import PaperMeta, Verdict, classify_paper
 from resolver import (
     blacklisted_work_type_reason, normalize_identifier, crossref_metadata,
@@ -349,6 +348,7 @@ def poll_one_feed(feed: dict, state: dict, dry_run: bool,
                 continue
             verdict = classify_paper(meta, backend=backend)
         except Exception as e:
+            _DOI_ONCE.release(doi.lower())
             counts['error'] += 1
             _log(f'FILTER_FAIL {doi}: {e}')
             _digest_rss(meta, doi, 'filter_failed',
@@ -388,15 +388,14 @@ _DOI_ONCE = OnceGuard()
 def _acquire_lock():
     """Single-instance lock so overlapping launchd firings don't pile up.
     Returns the open lock-file (keep it around to hold the lock)."""
-    f = open(LOCK_PATH, 'w')
-    try:
-        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        f.close()
+    fh = try_nonblocking_lock(LOCK_PATH)
+    if fh is None:
         return None
-    f.write(str(os.getpid()))
-    f.flush()
-    return f
+    fh.seek(0)
+    fh.truncate()
+    fh.write(str(os.getpid()))
+    fh.flush()
+    return fh
 
 
 def _scan_scholar_alerts_imap(dry_run: bool):
@@ -461,7 +460,6 @@ def run_tick(dry_run: bool, force: bool = False, backend: str = 'consensus',
         if not dry_run and lock and lock is not True:
             try:
                 lock.close()
-                os.unlink(LOCK_PATH)
             except Exception:
                 pass
 

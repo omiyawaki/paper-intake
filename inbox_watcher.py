@@ -27,11 +27,14 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from io_lock import exclusive_file_lock
+from io_lock import KeyedLocks, exclusive_file_lock
 
 sys.path.insert(0, str(Path(__file__).parent))
 import pdf_backlog
 from glean_backend import GLEAN_RUNNER, glean_subprocess_env
+
+_DOI_LOCKS = KeyedLocks(prefix='doi')
+_CITEKEY_LOCKS = KeyedLocks(prefix='citekey')
 
 INTAKE_DIR = Path.home() / 'Documents' / 'glean' / 'intake'
 UNMATCHED_DIR = INTAKE_DIR / 'unmatched'
@@ -258,7 +261,8 @@ def _process_pdf_unlocked(path: Path) -> None:
     forced_ck = _read_citekey_sidecar(path)
     if forced_ck:
         log(f'FORCED citekey={forced_ck} from sidecar for {path.name}')
-        ok, detail = glean_attach(forced_ck, path)
+        with _CITEKEY_LOCKS.locked(forced_ck.lower()):
+            ok, detail = glean_attach(forced_ck, path)
         if not ok:
             log(f'ATTACH_FAILED (forced) citekey={forced_ck}: {detail}')
             return
@@ -286,7 +290,9 @@ def _process_pdf_unlocked(path: Path) -> None:
     if not citekey:
         log(f'NO_CITEKEY doi={doi}; leaving in place for manual review')
         return
-    ok, detail = glean_attach(citekey, path)
+    with _DOI_LOCKS.locked(doi.lower()):
+        with _CITEKEY_LOCKS.locked(citekey.lower()):
+            ok, detail = glean_attach(citekey, path)
     if not ok:
         log(f'ATTACH_FAILED citekey={citekey} doi={doi}: {detail}')
         return

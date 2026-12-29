@@ -325,6 +325,12 @@ def migrate_legacy_gaveup() -> int:
     new deeper-resolution pass picks them up. Returns the number of
     entries migrated; safe to call repeatedly (no-op once the legacy
     file is gone)."""
+    with exclusive_file_lock(LEGACY_GAVEUP_PATH):
+        with exclusive_file_lock(INVESTIGATE_PATH):
+            return _migrate_legacy_gaveup_unlocked()
+
+
+def _migrate_legacy_gaveup_unlocked() -> int:
     if not os.path.exists(LEGACY_GAVEUP_PATH):
         return 0
     legacy = _load(LEGACY_GAVEUP_PATH)

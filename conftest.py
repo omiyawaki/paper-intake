@@ -13,6 +13,8 @@ import stat
 import tempfile
 from pathlib import Path
 
+import io_lock
+
 _STUB_DIR = Path(tempfile.gettempdir()) / "paper-intake-test-glean-stubs"
 _STUB_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -26,3 +28,9 @@ for path in (_PYTHON, _RUNNER):
 
 os.environ.setdefault("GLEAN_PYTHON", str(_PYTHON))
 os.environ.setdefault("GLEAN_RUNNER", str(_RUNNER))
+
+# KeyedLocks resolve LOCK_DIR at use time. Point it at a throwaway
+# directory so tests never create .locks/ in the checkout.
+_LOCK_DIR = Path(tempfile.gettempdir()) / "paper-intake-test-locks"
+_LOCK_DIR.mkdir(parents=True, exist_ok=True)
+io_lock.LOCK_DIR = _LOCK_DIR

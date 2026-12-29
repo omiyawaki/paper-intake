@@ -12,8 +12,9 @@ of staring at a stale unread count.
 """
 from __future__ import annotations
 
+import hashlib
 import json
-import os
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -74,6 +75,38 @@ def read_pending() -> list[dict]:
     return out
 
 
+def sent_marker_path() -> Path:
+    path = Path(DIGEST_PATH)
+    return path.with_name(path.name + '.sent')
+
+
+def pending_fingerprint() -> str:
+    path = Path(DIGEST_PATH)
+    if not path.exists():
+        return ''
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def mark_sent(fingerprint: str) -> None:
+    if not fingerprint:
+        return
+    sent_marker_path().write_text(fingerprint)
+
+
+def sent_fingerprint() -> str:
+    path = sent_marker_path()
+    if not path.exists():
+        return ''
+    return path.read_text().strip()
+
+
+def clear_sent() -> None:
+    try:
+        sent_marker_path().unlink()
+    except FileNotFoundError:
+        pass
+
+
 def rotate() -> Optional[Path]:
     """Atomically move the pending file into the archive and return its
     new path. Returns None if there was nothing to rotate.
@@ -91,6 +124,9 @@ def rotate_unlocked() -> Optional[Path]:
         return None
     ARCHIVE_DIR.mkdir(exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime('%Y-%m-%d-%H%M%S')
-    dest = ARCHIVE_DIR / f'{stamp}.jsonl'
+    dest = ARCHIVE_DIR / f'{stamp}.{uuid.uuid4().hex[:8]}.jsonl'
+    while dest.exists():
+        dest = ARCHIVE_DIR / f'{stamp}.{uuid.uuid4().hex[:8]}.jsonl'
     DIGEST_PATH.rename(dest)
+    clear_sent()
     return dest

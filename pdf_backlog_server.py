@@ -1122,8 +1122,9 @@ def _start_backfill_worker() -> None:
 
 OPERATION_ID_HEADER = 'X-Glean-Operation-ID'
 _OPERATION_GATE = OperationGate()
-_DOI_LOCKS = KeyedLocks()
-_CITEKEY_LOCKS = KeyedLocks()
+_DOI_LOCKS = KeyedLocks(prefix='doi')
+_DOI_HTTP_LOCKS = KeyedLocks(prefix='doi-http', cross_process=False)
+_CITEKEY_LOCKS = KeyedLocks(prefix='citekey')
 _ATTACH_ONCE = OnceGuard()
 # Kept as a clear() alias so existing tests can reset the gate.
 _OPERATION_RESPONSE_CACHE = _OPERATION_GATE
@@ -1677,7 +1678,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         entry from review_queue.md and log the decision."""
         if not doi:
             return {'ok': False, 'error': 'missing doi'}
-        with _DOI_LOCKS.locked(review_queue.canonicalize_doi(doi)):
+        # Thread lock only: the worker subprocess takes the DOI flock
+        # around glean check-then-create. Holding that flock here would
+        # deadlock the child.
+        with _DOI_HTTP_LOCKS.locked(review_queue.canonicalize_doi(doi)):
             return self._review_action_add_unlocked(
                 doi, require_queue_entry=require_queue_entry,
             )

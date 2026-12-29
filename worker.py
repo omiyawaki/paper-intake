@@ -12,7 +12,6 @@ handled cleanly (added / already present / skipped as preprint or abstract).
 from __future__ import annotations
 
 import argparse
-import fcntl
 import json
 import os
 import re
@@ -30,7 +29,7 @@ from resolver import (
     is_preprint_doi, crossref_metadata, normalize_identifier, verify_doi,
     investigate_doi, blacklisted_work_type_reason,
 )
-from io_lock import KeyedLocks
+from io_lock import KeyedLocks, try_nonblocking_lock
 from pdf_fetch import PdfFetcher, fetch_pdf, resolve_ams_landing_url
 from supersession import (
     evaluate_pair, last_names, SupersessionVerdict,
@@ -43,7 +42,7 @@ import pdf_backlog
 TOOL_DIR = os.path.dirname(os.path.abspath(__file__))
 LOG_PATH = os.path.join(TOOL_DIR, 'worker.log')
 LOCK_PATH = os.path.join(TOOL_DIR, '.worker_scan.lock')
-_DOI_LOCKS = KeyedLocks()
+_DOI_LOCKS = KeyedLocks(prefix='doi')
 
 # ---------- logging ----------
 
@@ -935,12 +934,11 @@ def _process_investigate_queue(already_added_dois: set[str], dry_run: bool,
 
 def _acquire_scan_lock():
     """Single-instance lock so overlapping launchd firings don't double-scan."""
-    fh = open(LOCK_PATH, 'w')
-    try:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        fh.close()
+    fh = try_nonblocking_lock(LOCK_PATH)
+    if fh is None:
         return None
+    fh.seek(0)
+    fh.truncate()
     fh.write(str(os.getpid()))
     fh.flush()
     return fh
@@ -961,7 +959,6 @@ def run_scan(dry_run: bool):
         if not dry_run and lock and lock is not True:
             try:
                 lock.close()
-                os.unlink(LOCK_PATH)
             except Exception:
                 pass
 

@@ -458,10 +458,14 @@ def _send(subject: str, text_body: str, html_body: str) -> None:
     msg.attach(MIMEText(text_body, 'plain', 'utf-8'))
     msg.attach(MIMEText(html_body, 'html', 'utf-8'))
 
-    r = subprocess.run(
-        [MSMTP, '-a', 'icloud', MAIL_TO],
-        input=msg.as_string(), text=True, capture_output=True,
-    )
+    try:
+        r = subprocess.run(
+            [MSMTP, '-a', 'icloud', MAIL_TO],
+            input=msg.as_string(), text=True, capture_output=True,
+            timeout=120,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f'msmtp timed out after 120s: {exc}') from exc
     if r.returncode != 0:
         raise RuntimeError(
             f'msmtp failed rc={r.returncode}: {r.stderr.strip()[:300]}'
@@ -526,7 +530,14 @@ def main(argv=None) -> int:
             f'{datetime.now().strftime("%Y-%m-%d")}'
         )
 
-        _send(subject, text_body, html_body)
+        fingerprint = digest_state.pending_fingerprint()
+        already_sent = (
+            bool(fingerprint)
+            and fingerprint == digest_state.sent_fingerprint()
+        )
+        if not already_sent:
+            _send(subject, text_body, html_body)
+            digest_state.mark_sent(fingerprint)
         archive = digest_state.rotate_unlocked()
         if archive:
             print(f'Sent digest ({len(events)} events). Archived to {archive}')

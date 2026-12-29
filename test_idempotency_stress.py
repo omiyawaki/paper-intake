@@ -28,6 +28,7 @@ import digest
 import digest_state
 import frontend
 import inbox_watcher
+import io_lock
 import pdf_backlog
 import pdf_backlog_server
 import retry_queue
@@ -226,6 +227,7 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(inbox_watcher, "INTAKE_DIR", intake)
     monkeypatch.setattr(inbox_watcher, "UNMATCHED_DIR", unmatched)
     monkeypatch.setattr(inbox_watcher, "LOG_PATH", tmp_path / "inbox.log")
+    monkeypatch.setattr(io_lock, "LOCK_DIR", tmp_path / "locks")
 
     pdf_backlog_server._OPERATION_GATE.clear()
     pdf_backlog_server._ATTACH_ONCE.clear()
