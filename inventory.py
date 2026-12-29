@@ -64,6 +64,11 @@ def explicit_handlers() -> dict[str, str]:
 
 
 def _load_cache() -> dict[str, str]:
+    with exclusive_file_lock(CACHE_PATH):
+        return _load_cache_unlocked()
+
+
+def _load_cache_unlocked() -> dict[str, str]:
     if not os.path.exists(CACHE_PATH):
         return {}
     try:
@@ -74,14 +79,18 @@ def _load_cache() -> dict[str, str]:
 
 
 def _save_cache(cache: dict[str, str]):
+    with exclusive_file_lock(CACHE_PATH):
+        _save_cache_unlocked(cache)
+
+
+def _save_cache_unlocked(cache: dict[str, str]):
     payload = json.dumps(cache, indent=2, sort_keys=True)
 
     def writer(tmp):
         with open(tmp, 'w') as f:
             f.write(payload)
 
-    with exclusive_file_lock(CACHE_PATH):
-        atomic_replace(CACHE_PATH, writer)
+    atomic_replace(CACHE_PATH, writer)
 
 
 def lookup_publisher(prefix: str) -> str:
@@ -113,16 +122,18 @@ def regenerate(out_path: str = DEFAULT_OUT, verbose: bool = True) -> tuple[int, 
             prefixes[d.split('/', 1)[0]] += 1
 
     explicit = explicit_handlers()
-    cache = _load_cache()
-    new_prefixes = [p for p in prefixes if p not in cache]
-    if verbose:
-        print(f'{sum(prefixes.values())} DOIs across {len(prefixes)} prefixes. '
-              f'{len(new_prefixes)} new — looking up via CrossRef…', flush=True)
-    for prefix in new_prefixes:
-        cache[prefix] = lookup_publisher(prefix)
-        time.sleep(0.4)
-    if new_prefixes:
-        _save_cache(cache)
+    with exclusive_file_lock(CACHE_PATH):
+        cache = _load_cache_unlocked()
+        new_prefixes = [p for p in prefixes if p not in cache]
+        if verbose:
+            print(f'{sum(prefixes.values())} DOIs across {len(prefixes)} prefixes. '
+                  f'{len(new_prefixes)} new — looking up via CrossRef…',
+                  flush=True)
+        for prefix in new_prefixes:
+            cache[prefix] = lookup_publisher(prefix)
+            time.sleep(0.4)
+        if new_prefixes:
+            _save_cache_unlocked(cache)
 
     lines = [
         '# glean library — DOI prefix inventory\n\n',

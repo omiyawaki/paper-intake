@@ -23,6 +23,7 @@ LOCK_DIR = Path(__file__).parent / '.locks'
 
 _DEFAULT_TTL_S = 3600.0
 _DEFAULT_MAX_SIZE = 4096
+KEYED_LOCK_BUCKETS = 128
 
 
 @contextmanager
@@ -79,11 +80,13 @@ def atomic_replace(dest, writer) -> None:
 
 
 class KeyedLocks:
-    """Per-key ``threading.Lock`` plus a persistent flock (never unlinked).
+    """Fixed-bucket ``threading.Lock`` plus a persistent flock (never unlinked).
 
-    The thread lock serializes in-process callers (flock on two fds of
-    the same inode can deadlock a single process). The flock serializes
-    worker / server / poller / watcher processes.
+    Keys hash into ``buckets`` slots (default 128), so neither the
+    in-memory map nor the lockfile directory grows with distinct DOIs
+    or citekeys. The thread lock serializes in-process callers (flock
+    on two fds of the same inode can deadlock a single process). The
+    flock serializes worker / server / poller / watcher processes.
     """
 
     def __init__(
@@ -92,10 +95,12 @@ class KeyedLocks:
         prefix: str = 'key',
         *,
         cross_process: bool = True,
+        buckets: int = KEYED_LOCK_BUCKETS,
     ) -> None:
         self._lock_dir = Path(lock_dir) if lock_dir is not None else None
         self._prefix = prefix or 'key'
         self._cross_process = cross_process
+        self._buckets = max(1, int(buckets))
         self._guard = threading.Lock()
         self._local: dict[str, threading.Lock] = {}
 
@@ -105,16 +110,20 @@ class KeyedLocks:
         dest.mkdir(parents=True, exist_ok=True)
         return dest
 
-    def _path(self, key: str) -> Path:
+    def _bucket(self, key: str) -> int:
         digest = hashlib.sha256(
             f'{self._prefix}:{key or ""}'.encode('utf-8')
-        ).hexdigest()
-        return self._dir() / f'{self._prefix}-{digest}.lock'
+        ).digest()
+        return int.from_bytes(digest[:8], 'big') % self._buckets
+
+    def _path(self, key: str) -> Path:
+        return self._dir() / f'{self._prefix}-{self._bucket(key):03d}.lock'
 
     @contextmanager
     def locked(self, key: str) -> Iterator[None]:
+        bucket = str(self._bucket(key))
         with self._guard:
-            local = self._local.setdefault(key or '', threading.Lock())
+            local = self._local.setdefault(bucket, threading.Lock())
         with local:
             if not self._cross_process:
                 yield

@@ -329,6 +329,7 @@ def poll_one_feed(feed: dict, state: dict, dry_run: bool,
         if not _DOI_ONCE.claim(doi.lower()):
             counts['duplicate'] += 1
             continue
+        keep = False
         try:
             skip_reason = blacklisted_work_type_reason(meta)
             if skip_reason:
@@ -337,30 +338,29 @@ def poll_one_feed(feed: dict, state: dict, dry_run: bool,
                     confidence='high',
                     reason=skip_reason,
                 )
-                outcome = _route(
-                    meta, doi, verdict, entry.get('link') or url, dry_run)
-                if outcome.startswith('save'):
-                    counts['save'] += 1
-                elif outcome == 'maybe':
-                    counts['maybe'] += 1
-                else:
-                    counts['skip'] += 1
-                continue
-            verdict = classify_paper(meta, backend=backend)
+            else:
+                verdict = classify_paper(meta, backend=backend)
+            outcome = _route(
+                meta, doi, verdict, entry.get('link') or url, dry_run)
+            if outcome == 'save':
+                counts['save'] += 1
+                keep = True
+            elif outcome == 'maybe':
+                counts['maybe'] += 1
+                keep = True
+            elif outcome == 'skip':
+                counts['skip'] += 1
+                keep = True
+            else:
+                counts['error'] += 1
         except Exception as e:
-            _DOI_ONCE.release(doi.lower())
             counts['error'] += 1
             _log(f'FILTER_FAIL {doi}: {e}')
             _digest_rss(meta, doi, 'filter_failed',
                         entry.get('link') or url, detail=str(e))
-            continue
-        outcome = _route(meta, doi, verdict, entry.get('link') or url, dry_run)
-        if outcome.startswith('save'):
-            counts['save'] += 1
-        elif outcome == 'maybe':
-            counts['maybe'] += 1
-        else:
-            counts['skip'] += 1
+        finally:
+            if not keep:
+                _DOI_ONCE.release(doi.lower())
 
     # Update state
     fs['seen_entry_ids'] = seen_list[-SEEN_CAP:]

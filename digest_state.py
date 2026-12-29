@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from io_lock import exclusive_file_lock
+from io_lock import atomic_replace, exclusive_file_lock
 
 TOOL_DIR = Path(__file__).parent
 DIGEST_PATH = TOOL_DIR / 'digest_events.jsonl'
@@ -90,7 +90,12 @@ def pending_fingerprint() -> str:
 def mark_sent(fingerprint: str) -> None:
     if not fingerprint:
         return
-    sent_marker_path().write_text(fingerprint)
+    dest = sent_marker_path()
+
+    def writer(tmp):
+        Path(tmp).write_text(fingerprint)
+
+    atomic_replace(dest, writer)
 
 
 def sent_fingerprint() -> str:

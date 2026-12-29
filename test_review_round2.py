@@ -24,7 +24,13 @@ import inventory
 import io_lock
 import retry_queue
 import worker
-from io_lock import KeyedLocks, OnceGuard, OperationGate, try_nonblocking_lock
+from io_lock import (
+    KeyedLocks,
+    OnceGuard,
+    OperationGate,
+    exclusive_file_lock,
+    try_nonblocking_lock,
+)
 from relevance_filter import PaperMeta, Verdict
 from test_idempotency_stress import (
     AUTHOR,
@@ -421,8 +427,10 @@ def test_inventory_regenerate_atomic_out(tmp_path, monkeypatch):
 def test_migrate_legacy_gaveup_locked_no_corrupt(tmp_path, monkeypatch):
     legacy = tmp_path / "pending_verify_gaveup.json"
     investigate = tmp_path / "pending_verify_investigate.json"
+    monkeypatch.setattr(retry_queue, "QUEUE_PATH", str(tmp_path / "pending_verify.json"))
     monkeypatch.setattr(retry_queue, "LEGACY_GAVEUP_PATH", str(legacy))
     monkeypatch.setattr(retry_queue, "INVESTIGATE_PATH", str(investigate))
+    (tmp_path / "pending_verify.json").write_text("{}")
     legacy.write_text(json.dumps({
         "mid|10.1/a": {
             "message_id": "mid", "doi": "10.1/a", "method": "url",
@@ -447,3 +455,144 @@ def test_migrate_legacy_gaveup_locked_no_corrupt(tmp_path, monkeypatch):
     assert not legacy.exists()
     moved = [n for n in results if isinstance(n, int)]
     assert sum(moved) >= 1
+
+
+# ---------- Round 3: lock order, poller route release, hashed buckets ----------
+
+
+_LEGACY_ENTRY = {
+    "message_id": "mid", "doi": "10.1/a", "method": "url",
+    "title": "T", "authors_line": "", "publisher_url": "",
+    "alert_author": "", "subject": "",
+    "first_seen": 1, "last_retry": 1, "next_retry": 1,
+    "retry_count": 6, "last_reason": "404",
+}
+
+
+def test_migrate_blocks_while_queue_lock_held(tmp_path, monkeypatch):
+    queue = tmp_path / "pending_verify.json"
+    legacy = tmp_path / "pending_verify_gaveup.json"
+    investigate = tmp_path / "pending_verify_investigate.json"
+    monkeypatch.setattr(retry_queue, "QUEUE_PATH", str(queue))
+    monkeypatch.setattr(retry_queue, "LEGACY_GAVEUP_PATH", str(legacy))
+    monkeypatch.setattr(retry_queue, "INVESTIGATE_PATH", str(investigate))
+    queue.write_text("{}")
+    investigate.write_text("{}")
+    legacy.write_text(json.dumps({"mid|10.1/a": _LEGACY_ENTRY}))
+
+    started = threading.Event()
+    finished = threading.Event()
+
+    def run():
+        started.set()
+        retry_queue.migrate_legacy_gaveup()
+        finished.set()
+
+    with exclusive_file_lock(queue):
+        thread = threading.Thread(target=run)
+        thread.start()
+        assert started.wait(timeout=2)
+        time.sleep(0.3)
+        assert not finished.is_set(), "migration must wait while QUEUE is held"
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert finished.is_set()
+    assert json.loads(investigate.read_text())
+    assert not legacy.exists()
+
+
+def _stub_single_entry_feed(monkeypatch, entry_id="entry-1"):
+    monkeypatch.setattr(
+        custom_poller, "_conditional_get",
+        lambda url, fs: (200, b"<feed />", {}),
+    )
+
+    def fake_parse(_body):
+        return types.SimpleNamespace(entries=[{
+            "id": entry_id,
+            "link": "https://example.test/paper",
+            "title": "Stress Paper",
+        }])
+
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "feedparser",
+        types.SimpleNamespace(parse=fake_parse),
+    )
+    meta = PaperMeta(title="Stress Paper", authors=AUTHOR, journal="J", doi=DOI)
+    monkeypatch.setattr(
+        custom_poller, "entry_to_paper_meta", lambda entry, feed: (meta, DOI)
+    )
+    monkeypatch.setattr(custom_poller, "blacklisted_work_type_reason", lambda *_: None)
+    return meta
+
+
+def test_poller_save_failed_not_marked_duplicate(isolated_state, monkeypatch):
+    routes = []
+    _stub_single_entry_feed(monkeypatch, "entry-save-fail")
+    monkeypatch.setattr(
+        custom_poller, "classify_paper",
+        lambda paper, backend="consensus": Verdict(
+            decision="save", confidence="high", reason="on topic",
+        ),
+    )
+
+    def fail_route(meta, doi, verdict, art_url, dry_run):
+        routes.append(doi)
+        return "save_failed"
+
+    monkeypatch.setattr(custom_poller, "_route", fail_route)
+    feed = {"url": "https://example.test/feed"}
+    custom_poller.poll_one_feed(feed, {}, dry_run=False)
+    custom_poller.poll_one_feed(feed, {}, dry_run=False)
+    assert routes == [DOI, DOI]
+
+
+def test_poller_route_exception_not_marked_duplicate(isolated_state, monkeypatch):
+    routes = []
+    _stub_single_entry_feed(monkeypatch, "entry-route-exc")
+    monkeypatch.setattr(
+        custom_poller, "classify_paper",
+        lambda paper, backend="consensus": Verdict(
+            decision="save", confidence="high", reason="on topic",
+        ),
+    )
+
+    def boom_route(meta, doi, verdict, art_url, dry_run):
+        routes.append(doi)
+        raise RuntimeError("worker exploded")
+
+    monkeypatch.setattr(custom_poller, "_route", boom_route)
+    feed = {"url": "https://example.test/feed"}
+    custom_poller.poll_one_feed(feed, {}, dry_run=False)
+    custom_poller.poll_one_feed(feed, {}, dry_run=False)
+    assert routes == [DOI, DOI]
+
+
+def test_keyed_locks_bucket_count_bounded(tmp_path):
+    lock_dir = tmp_path / "locks"
+    buckets = 64
+    locks = KeyedLocks(lock_dir=str(lock_dir), prefix="doi", buckets=buckets)
+    for index in range(5000):
+        with locks.locked(f"10.1/{index}"):
+            pass
+    assert len(locks._local) <= buckets
+    files = list(lock_dir.glob("*.lock"))
+    assert len(files) <= buckets
+    assert files, "bucket lockfiles must persist"
+    inode = files[0].stat().st_ino
+    with locks.locked("10.1/0"):
+        pass
+    assert files[0].is_file()
+    assert files[0].stat().st_ino == inode
+
+
+def test_digest_sent_marker_atomic_replace(monkeypatch, tmp_path):
+    pending = tmp_path / "digest_events.jsonl"
+    monkeypatch.setattr(digest_state, "DIGEST_PATH", pending)
+    pending.write_text("event\n")
+    results, errors = fire_twice(lambda: digest_state.mark_sent("abc123"))
+    _assert_no_thread_crash(errors)
+    assert digest_state.sent_fingerprint() == "abc123"
+    leftovers = list(tmp_path.glob(".*.tmp"))
+    assert leftovers == []
