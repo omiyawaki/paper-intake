@@ -12,11 +12,14 @@ of staring at a stale unread count.
 """
 from __future__ import annotations
 
+import hashlib
 import json
-import os
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
+
+from io_lock import atomic_replace, exclusive_file_lock
 
 TOOL_DIR = Path(__file__).parent
 DIGEST_PATH = TOOL_DIR / 'digest_events.jsonl'
@@ -50,8 +53,9 @@ def append(kind: str, status: str, *,
         'alert_author': alert_author or '',
         'publisher_url': publisher_url or '',
     }
-    with open(DIGEST_PATH, 'a') as f:
-        f.write(json.dumps(rec, ensure_ascii=False) + '\n')
+    with exclusive_file_lock(DIGEST_PATH):
+        with open(DIGEST_PATH, 'a') as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + '\n')
 
 
 def read_pending() -> list[dict]:
@@ -71,6 +75,43 @@ def read_pending() -> list[dict]:
     return out
 
 
+def sent_marker_path() -> Path:
+    path = Path(DIGEST_PATH)
+    return path.with_name(path.name + '.sent')
+
+
+def pending_fingerprint() -> str:
+    path = Path(DIGEST_PATH)
+    if not path.exists():
+        return ''
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def mark_sent(fingerprint: str) -> None:
+    if not fingerprint:
+        return
+    dest = sent_marker_path()
+
+    def writer(tmp):
+        Path(tmp).write_text(fingerprint)
+
+    atomic_replace(dest, writer)
+
+
+def sent_fingerprint() -> str:
+    path = sent_marker_path()
+    if not path.exists():
+        return ''
+    return path.read_text().strip()
+
+
+def clear_sent() -> None:
+    try:
+        sent_marker_path().unlink()
+    except FileNotFoundError:
+        pass
+
+
 def rotate() -> Optional[Path]:
     """Atomically move the pending file into the archive and return its
     new path. Returns None if there was nothing to rotate.
@@ -79,10 +120,18 @@ def rotate() -> Optional[Path]:
     worker writing to DIGEST_PATH lands either in the old inode (archive)
     or the new file — never lost.
     """
+    with exclusive_file_lock(DIGEST_PATH):
+        return rotate_unlocked()
+
+
+def rotate_unlocked() -> Optional[Path]:
     if not DIGEST_PATH.exists():
         return None
     ARCHIVE_DIR.mkdir(exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime('%Y-%m-%d-%H%M%S')
-    dest = ARCHIVE_DIR / f'{stamp}.jsonl'
+    dest = ARCHIVE_DIR / f'{stamp}.{uuid.uuid4().hex[:8]}.jsonl'
+    while dest.exists():
+        dest = ARCHIVE_DIR / f'{stamp}.{uuid.uuid4().hex[:8]}.jsonl'
     DIGEST_PATH.rename(dest)
+    clear_sent()
     return dest

@@ -52,8 +52,8 @@ def _default_glean_runner() -> str:
     )
 
 
-GLEAN_PYTHON = os.environ.get("GLEAN_PYTHON", _default_glean_python())
-GLEAN_RUNNER = os.environ.get("GLEAN_RUNNER", _default_glean_runner())
+GLEAN_PYTHON = os.environ.get("GLEAN_PYTHON") or _default_glean_python()
+GLEAN_RUNNER = os.environ.get("GLEAN_RUNNER") or _default_glean_runner()
 GLEAN_LIBRARY = Path(os.environ.get(
     "GLEAN_LIBRARY", str(Path.home() / "Documents" / "glean"),
 )).expanduser()

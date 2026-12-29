@@ -24,6 +24,8 @@ import re
 from pathlib import Path
 from typing import Optional
 
+from io_lock import atomic_replace, exclusive_file_lock
+
 TOOL_DIR = Path(__file__).parent
 QUEUE_PATH = TOOL_DIR / 'review_queue.md'
 
@@ -161,9 +163,9 @@ def _write_chunks(chunks: list[str]) -> None:
     new_text = ''.join('## ' + c.rstrip() + '\n\n' for c in chunks)
     if new_text and not new_text.startswith('\n'):
         new_text = '\n' + new_text
-    tmp = QUEUE_PATH.with_suffix('.tmp')
-    tmp.write_text(new_text)
-    tmp.replace(QUEUE_PATH)
+    def writer(tmp):
+        Path(tmp).write_text(new_text)
+    atomic_replace(QUEUE_PATH, writer)
 
 
 def reconcile(library_dois: Optional[set[str]] = None,
@@ -183,6 +185,12 @@ def reconcile(library_dois: Optional[set[str]] = None,
             'removed_decided': 0,
         }
 
+    with exclusive_file_lock(QUEUE_PATH):
+        return _reconcile_unlocked(library_dois, decision_dois)
+
+
+def _reconcile_unlocked(library_dois: Optional[set[str]],
+                        decision_dois: Optional[set[str]]) -> dict[str, int]:
     library = {
         _normalize_doi(doi)
         for doi in (library_dois if library_dois is not None
@@ -259,6 +267,18 @@ def remove_by_doi(doi: str,
     target = canonicalize_doi(doi)
     if not target:
         return _remove_result('missing_doi', target)
+    with exclusive_file_lock(QUEUE_PATH):
+        return _remove_by_doi_unlocked(
+            target, decision_dois=decision_dois, library_dois=library_dois,
+        )
+
+
+def _remove_by_doi_unlocked(
+    target: str,
+    *,
+    decision_dois: Optional[set[str]] = None,
+    library_dois: Optional[set[str]] = None,
+) -> dict:
     if not QUEUE_PATH.exists():
         decisions = {
             canonicalize_doi(d)

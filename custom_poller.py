@@ -31,6 +31,7 @@ from cadence import (
     cadence_from_timestamps, humanize,
     DEFAULT_MIN, DEFAULT_MAX, DEFAULT_FALLBACK,
 )
+from io_lock import OnceGuard, atomic_replace, try_nonblocking_lock
 from relevance_filter import PaperMeta, Verdict, classify_paper
 from resolver import (
     blacklisted_work_type_reason, normalize_identifier, crossref_metadata,
@@ -81,10 +82,10 @@ def load_state() -> dict:
 
 
 def save_state(state: dict):
-    tmp = STATE_PATH + '.tmp'
-    with open(tmp, 'w') as f:
-        json.dump(state, f, indent=2, sort_keys=True)
-    os.replace(tmp, STATE_PATH)
+    def writer(tmp):
+        with open(tmp, 'w') as f:
+            json.dump(state, f, indent=2, sort_keys=True)
+    atomic_replace(STATE_PATH, writer)
 
 
 def learn_cadence_for(feed: dict, fs: dict) -> float:
@@ -325,6 +326,10 @@ def poll_one_feed(feed: dict, state: dict, dry_run: bool,
             except Exception as e:
                 _log(f'WARN: digest_state.append failed: {e}')
             continue
+        if not _DOI_ONCE.claim(doi.lower()):
+            counts['duplicate'] += 1
+            continue
+        keep = False
         try:
             skip_reason = blacklisted_work_type_reason(meta)
             if skip_reason:
@@ -333,29 +338,29 @@ def poll_one_feed(feed: dict, state: dict, dry_run: bool,
                     confidence='high',
                     reason=skip_reason,
                 )
-                outcome = _route(
-                    meta, doi, verdict, entry.get('link') or url, dry_run)
-                if outcome.startswith('save'):
-                    counts['save'] += 1
-                elif outcome == 'maybe':
-                    counts['maybe'] += 1
-                else:
-                    counts['skip'] += 1
-                continue
-            verdict = classify_paper(meta, backend=backend)
+            else:
+                verdict = classify_paper(meta, backend=backend)
+            outcome = _route(
+                meta, doi, verdict, entry.get('link') or url, dry_run)
+            if outcome == 'save':
+                counts['save'] += 1
+                keep = True
+            elif outcome == 'maybe':
+                counts['maybe'] += 1
+                keep = True
+            elif outcome == 'skip':
+                counts['skip'] += 1
+                keep = True
+            else:
+                counts['error'] += 1
         except Exception as e:
             counts['error'] += 1
             _log(f'FILTER_FAIL {doi}: {e}')
             _digest_rss(meta, doi, 'filter_failed',
                         entry.get('link') or url, detail=str(e))
-            continue
-        outcome = _route(meta, doi, verdict, entry.get('link') or url, dry_run)
-        if outcome.startswith('save'):
-            counts['save'] += 1
-        elif outcome == 'maybe':
-            counts['maybe'] += 1
-        else:
-            counts['skip'] += 1
+        finally:
+            if not keep:
+                _DOI_ONCE.release(doi.lower())
 
     # Update state
     fs['seen_entry_ids'] = seen_list[-SEEN_CAP:]
@@ -377,21 +382,20 @@ def poll_one_feed(feed: dict, state: dict, dry_run: bool,
 
 
 LOCK_PATH = os.path.join(TOOL_DIR, '.custom_poller.lock')
+_DOI_ONCE = OnceGuard()
 
 
 def _acquire_lock():
     """Single-instance lock so overlapping launchd firings don't pile up.
     Returns the open lock-file (keep it around to hold the lock)."""
-    import fcntl
-    f = open(LOCK_PATH, 'w')
-    try:
-        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        f.close()
+    fh = try_nonblocking_lock(LOCK_PATH)
+    if fh is None:
         return None
-    f.write(str(os.getpid()))
-    f.flush()
-    return f
+    fh.seek(0)
+    fh.truncate()
+    fh.write(str(os.getpid()))
+    fh.flush()
+    return fh
 
 
 def _scan_scholar_alerts_imap(dry_run: bool):
@@ -456,7 +460,6 @@ def run_tick(dry_run: bool, force: bool = False, backend: str = 'consensus',
         if not dry_run and lock and lock is not True:
             try:
                 lock.close()
-                os.unlink(LOCK_PATH)
             except Exception:
                 pass
 

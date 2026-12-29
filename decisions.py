@@ -17,6 +17,8 @@ import sys
 from datetime import datetime, timezone
 from typing import Optional
 
+from io_lock import exclusive_file_lock
+
 TOOL_DIR = os.path.dirname(os.path.abspath(__file__))
 DECISIONS_PATH = os.path.join(TOOL_DIR, 'decisions.jsonl')
 
@@ -45,8 +47,26 @@ def log_decision(doi: str, user_decision: str, *, title: str = '',
         first = authors.split(',')[0].strip()
         if first:
             entry['first_author'] = first
-    with open(DECISIONS_PATH, 'a') as f:
-        f.write(json.dumps(entry) + '\n')
+    canonical = (doi or '').strip().lower().rstrip('/')
+    with exclusive_file_lock(DECISIONS_PATH):
+        if os.path.exists(DECISIONS_PATH):
+            with open(DECISIONS_PATH) as existing:
+                for line in existing:
+                    if not line.strip():
+                        continue
+                    try:
+                        prior = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if (
+                        (prior.get('doi') or '').strip().lower().rstrip('/')
+                        == canonical
+                        and prior.get('user') == user_decision
+                        and (prior.get('source') or '') == (source or '')
+                    ):
+                        return
+        with open(DECISIONS_PATH, 'a') as f:
+            f.write(json.dumps(entry) + '\n')
 
 
 def load_recent_decisions(n: int = 12) -> list[dict]:

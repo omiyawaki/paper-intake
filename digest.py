@@ -31,6 +31,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import digest_state
 import pdf_backlog
 import retry_queue
+from io_lock import exclusive_file_lock
 
 # Digest emails may be read on any machine, so link to fractus's Tailnet
 # address rather than the colocated loopback endpoint. The tailnet IP is used
@@ -457,10 +458,14 @@ def _send(subject: str, text_body: str, html_body: str) -> None:
     msg.attach(MIMEText(text_body, 'plain', 'utf-8'))
     msg.attach(MIMEText(html_body, 'html', 'utf-8'))
 
-    r = subprocess.run(
-        [MSMTP, '-a', 'icloud', MAIL_TO],
-        input=msg.as_string(), text=True, capture_output=True,
-    )
+    try:
+        r = subprocess.run(
+            [MSMTP, '-a', 'icloud', MAIL_TO],
+            input=msg.as_string(), text=True, capture_output=True,
+            timeout=120,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f'msmtp timed out after 120s: {exc}') from exc
     if r.returncode != 0:
         raise RuntimeError(
             f'msmtp failed rc={r.returncode}: {r.stderr.strip()[:300]}'
@@ -495,42 +500,50 @@ def main(argv=None) -> int:
     except Exception:
         pass
 
-    events = digest_state.read_pending()
-    backlog_n = pdf_backlog.count()
+    with exclusive_file_lock(digest_state.DIGEST_PATH):
+        events = digest_state.read_pending()
+        backlog_n = pdf_backlog.count()
 
-    # Skip the send only if there's nothing of interest at all — no new
-    # events AND no outstanding backlog. --force-empty overrides this for
-    # smoke tests.
-    if not events and backlog_n == 0 and not args.force_empty:
+        # Skip the send only if there's nothing of interest at all — no new
+        # events AND no outstanding backlog. --force-empty overrides this for
+        # smoke tests.
+        if not events and backlog_n == 0 and not args.force_empty:
+            return 0
+
+        # Always render the full skeleton so the backlog section + summary
+        # show up even when no events fired since the last digest. With a
+        # backfilled backlog (e.g. after a one-time glean sweep), this is
+        # the whole point of sending.
+        text_body = _fmt_text(events)
+        html_body = _fmt_html(events)
+        host = socket.gethostname().split('.')[0]
+
+        subject_bits = []
+        if events:
+            subject_bits.append(f'{len(events)} event(s)')
+        if backlog_n:
+            subject_bits.append(f'{backlog_n} PDFs needed')
+        if not subject_bits:
+            subject_bits.append('no activity')
+        subject = (
+            f'[{host}-intake] {" · ".join(subject_bits)} — '
+            f'{datetime.now().strftime("%Y-%m-%d")}'
+        )
+
+        fingerprint = digest_state.pending_fingerprint()
+        already_sent = (
+            bool(fingerprint)
+            and fingerprint == digest_state.sent_fingerprint()
+        )
+        if not already_sent:
+            _send(subject, text_body, html_body)
+            digest_state.mark_sent(fingerprint)
+        archive = digest_state.rotate_unlocked()
+        if archive:
+            print(f'Sent digest ({len(events)} events). Archived to {archive}')
+        else:
+            print(f'Sent digest ({len(events)} events). Nothing to archive.')
         return 0
-
-    # Always render the full skeleton so the backlog section + summary
-    # show up even when no events fired since the last digest. With a
-    # backfilled backlog (e.g. after a one-time glean sweep), this is
-    # the whole point of sending.
-    text_body = _fmt_text(events)
-    html_body = _fmt_html(events)
-    host = socket.gethostname().split('.')[0]
-
-    subject_bits = []
-    if events:
-        subject_bits.append(f'{len(events)} event(s)')
-    if backlog_n:
-        subject_bits.append(f'{backlog_n} PDFs needed')
-    if not subject_bits:
-        subject_bits.append('no activity')
-    subject = (
-        f'[{host}-intake] {" · ".join(subject_bits)} — '
-        f'{datetime.now().strftime("%Y-%m-%d")}'
-    )
-
-    _send(subject, text_body, html_body)
-    archive = digest_state.rotate()
-    if archive:
-        print(f'Sent digest ({len(events)} events). Archived to {archive}')
-    else:
-        print(f'Sent digest ({len(events)} events). Nothing to archive.')
-    return 0
 
 
 if __name__ == '__main__':

@@ -26,6 +26,9 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import archive_fetch
 import archive_mirrors
+from io_lock import OnceGuard
+
+_ENTRY_ONCE = OnceGuard()
 
 BACKEND_BASE = os.environ.get(
     "PAPER_INTAKE_BACKEND_BASE",
@@ -185,82 +188,92 @@ def process_entry(entry: dict, *, dry_run: bool = False) -> str:
         )
         return "dry-run"
 
-    print(
-        f"[archive] fetching {tag} form={form} lane={lane} year={year}",
-        flush=True,
-    )
-    try:
-        mirrors = archive_mirrors.resolve_mirrors()
-        result = archive_fetch.fetch_archive_pdf(
-            doi=doi,
-            title=title,
-            year=year if year is None else int(year),
-            form=form,
-            archive_lane=lane,
-            mirrors=mirrors,
-        )
-    except Exception as exc:
-        report_attempt(
-            doi=doi, citekey=citekey, ok=False,
-            tried_labels=["archive-exception"], error=str(exc),
-        )
-        print(f"[archive] {tag}: exception {exc}", flush=True)
-        return "exception"
-    finally:
-        # Drop Chromium between entries so launchd restarts stay light.
-        try:
-            archive_fetch.close_browser()
-        except Exception:
-            pass
+    claim_key = (doi or citekey or tag).lower()
+    if not _ENTRY_ONCE.claim(claim_key):
+        return "duplicate"
 
-    if not result.ok or not result.pdf_bytes:
+    keep = False
+    try:
+        print(
+            f"[archive] fetching {tag} form={form} lane={lane} year={year}",
+            flush=True,
+        )
+        try:
+            mirrors = archive_mirrors.resolve_mirrors()
+            result = archive_fetch.fetch_archive_pdf(
+                doi=doi,
+                title=title,
+                year=year if year is None else int(year),
+                form=form,
+                archive_lane=lane,
+                mirrors=mirrors,
+            )
+        except Exception as exc:
+            report_attempt(
+                doi=doi, citekey=citekey, ok=False,
+                tried_labels=["archive-exception"], error=str(exc),
+            )
+            print(f"[archive] {tag}: exception {exc}", flush=True)
+            return "exception"
+        finally:
+            # Drop Chromium between entries so launchd restarts stay light.
+            try:
+                archive_fetch.close_browser()
+            except Exception:
+                pass
+
+        if not result.ok or not result.pdf_bytes:
+            report_attempt(
+                doi=doi,
+                citekey=citekey,
+                ok=False,
+                tried_labels=result.tried,
+                error=result.reason or "not found",
+            )
+            print(
+                f"[archive] {tag}: failed ({result.reason}) tried={result.tried}",
+                flush=True,
+            )
+            return "failed"
+
+        path = archive_fetch.write_temp_pdf(
+            result.pdf_bytes, prefix=f"archive_{citekey or 'doi'}_"
+        )
+        try:
+            ok, detail = attach_pdf(citekey, path)
+        finally:
+            try:
+                os.unlink(path)
+            except Exception:
+                pass
+
+        if ok:
+            report_attempt(
+                doi=doi,
+                citekey=citekey,
+                ok=True,
+                tried_labels=result.tried + [result.label],
+                error="",
+            )
+            print(
+                f"[archive] {tag}: attached via {result.label} ({detail})",
+                flush=True,
+            )
+            keep = True
+            return "attached"
+
         report_attempt(
             doi=doi,
             citekey=citekey,
             ok=False,
-            tried_labels=result.tried,
-            error=result.reason or "not found",
+            tried_labels=result.tried + [result.label or "attach"],
+            error=f"attach: {detail}",
         )
-        print(
-            f"[archive] {tag}: failed ({result.reason}) tried={result.tried}",
-            flush=True,
-        )
-        return "failed"
-
-    path = archive_fetch.write_temp_pdf(
-        result.pdf_bytes, prefix=f"archive_{citekey or 'doi'}_"
-    )
-    try:
-        ok, detail = attach_pdf(citekey, path)
+        print(f"[archive] {tag}: attach failed: {detail}", flush=True)
+        return "attach_failed"
     finally:
-        try:
-            os.unlink(path)
-        except Exception:
-            pass
-
-    if ok:
-        report_attempt(
-            doi=doi,
-            citekey=citekey,
-            ok=True,
-            tried_labels=result.tried + [result.label],
-            error="",
-        )
-        print(
-            f"[archive] {tag}: attached via {result.label} ({detail})",
-            flush=True,
-        )
-        return "attached"
-
-    report_attempt(
-        doi=doi,
-        citekey=citekey,
-        ok=False,
-        tried_labels=result.tried + [result.label or "attach"],
-        error=f"attach: {detail}",
-    )
-    print(f"[archive] {tag}: attach failed: {detail}", flush=True)
-    return "attach_failed"
+        if not keep:
+            _ENTRY_ONCE.release(claim_key)
 
 
 def run_loop(*, once: bool = False, dry_run: bool = False) -> int:

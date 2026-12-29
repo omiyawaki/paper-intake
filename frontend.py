@@ -34,13 +34,14 @@ import os
 import re
 import socketserver
 import sys
-import threading
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+
+from io_lock import KeyedLocks, OperationGate
 
 PORT = 8765
 BIND = '127.0.0.1'
@@ -1137,6 +1138,18 @@ def _safe_filename(name: str) -> str:
     return name[:200]
 
 
+def _choose_intake_dest(dest: Path, file_bytes: bytes) -> tuple[Path, bool]:
+    """Return (path, reused). Same-bytes retry reuses the existing file."""
+    if dest.exists():
+        try:
+            if dest.read_bytes() == file_bytes:
+                return dest, True
+        except OSError:
+            pass
+        dest = dest.with_name(f'{dest.stem}.{uuid.uuid4().hex[:8]}{dest.suffix}')
+    return dest, False
+
+
 def _atomic_write(dest: Path, data: bytes) -> None:
     """Write bytes to `dest` via a temp file in the same directory, then
     os.rename for atomicity. iCloud will only start syncing the final
@@ -1156,8 +1169,9 @@ def _atomic_write(dest: Path, data: bytes) -> None:
 # ---------- HTTP ----------
 
 OPERATION_ID_HEADER = 'X-Glean-Operation-ID'
-_OPERATION_RESPONSE_CACHE: dict[str, tuple[int, dict]] = {}
-_OPERATION_CACHE_LOCK = threading.Lock()
+_OPERATION_GATE = OperationGate()
+_INTAKE_LOCKS = KeyedLocks(prefix='intake')
+_OPERATION_RESPONSE_CACHE = _OPERATION_GATE
 
 
 def _proxy_headers(source_headers) -> dict:
@@ -1182,14 +1196,7 @@ def _with_operation_ack(body: dict, operation_id: str | None) -> dict:
 
 
 def _cached_operation_response(operation_id: str | None) -> tuple[int, dict] | None:
-    if not operation_id:
-        return None
-    with _OPERATION_CACHE_LOCK:
-        cached = _OPERATION_RESPONSE_CACHE.get(operation_id)
-    if cached is None:
-        return None
-    status, body = cached
-    return status, dict(body)
+    return _OPERATION_GATE.peek(operation_id)
 
 
 def _remember_operation_response(
@@ -1197,10 +1204,7 @@ def _remember_operation_response(
     status: int,
     body: dict,
 ) -> None:
-    if not operation_id or status >= 500:
-        return
-    with _OPERATION_CACHE_LOCK:
-        _OPERATION_RESPONSE_CACHE[operation_id] = (status, dict(body))
+    _OPERATION_GATE.remember(operation_id, status, body)
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -1302,9 +1306,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
 
     def do_POST(self):
-        cached = _cached_operation_response(self.headers.get(OPERATION_ID_HEADER))
+        operation_id = self.headers.get(OPERATION_ID_HEADER)
+        cached = _cached_operation_response(operation_id)
         if cached is not None:
             return self._json(cached[0], cached[1])
+        owned = _OPERATION_GATE.begin(operation_id)
+        if not owned:
+            cached = _cached_operation_response(operation_id)
+            if cached is not None:
+                return self._json(cached[0], cached[1])
+            return self._json(409, {
+                'ok': False,
+                'error': 'operation_in_progress',
+            })
+        try:
+            return self._do_POST_unlocked()
+        finally:
+            _OPERATION_GATE.finish(operation_id)
+
+    def _do_POST_unlocked(self):
         # Proxy review-queue + author actions to fractus. The Add path may
         # take tens of seconds (CrossRef + PDF fetch); the others are
         # instant. One unified proxy block handles all four.
@@ -1326,7 +1346,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 )
                 with urllib.request.urlopen(req, timeout=timeout) as r:
                     payload = r.read()
-                self.send_response(r.status)
+                    status = r.status
+                try:
+                    parsed = json.loads(payload.decode('utf-8') or '{}')
+                    if isinstance(parsed, dict):
+                        parsed = _with_operation_ack(
+                            parsed, self.headers.get(OPERATION_ID_HEADER),
+                        )
+                        _remember_operation_response(
+                            self.headers.get(OPERATION_ID_HEADER),
+                            status,
+                            parsed,
+                        )
+                        payload = json.dumps(parsed).encode('utf-8')
+                except json.JSONDecodeError:
+                    pass
+                self.send_response(status)
                 self.send_header('Content-Type', 'application/json')
                 self.send_header('Content-Length', str(len(payload)))
                 self.end_headers()
@@ -1373,38 +1408,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
         INTAKE_DIR.mkdir(parents=True, exist_ok=True)
         safe = _safe_filename(filename)
         dest = INTAKE_DIR / safe
-        # Unique-ify on collision so two uploads with the same filename
-        # don't stomp each other.
-        if dest.exists():
-            dest = INTAKE_DIR / f'{dest.stem}.{uuid.uuid4().hex[:8]}{dest.suffix}'
-
-        try:
-            _atomic_write(dest, file_bytes)
-        except Exception as e:
-            log(f'ATOMIC_WRITE failed: {e}')
-            return self._json(500, {'ok': False, 'error': 'write_failed', 'detail': str(e)})
-
-        # Per-entry drop sends a citekey hint. Stash it in a sidecar so
-        # fractus's watcher knows to skip DOI extraction and force-attach to
-        # the user-chosen record. Write the sidecar BEFORE the PDF so
-        # the watcher always sees both at once (filename ordering
-        # ensures the .citekey lands in the same iCloud sync window).
-        if citekey:
-            try:
-                _atomic_write(
-                    dest.with_suffix(dest.suffix + '.citekey'),
-                    citekey.encode('utf-8'),
-                )
-                log(f'SAVED {dest.name} bytes={len(file_bytes)} citekey={citekey}')
-            except Exception as e:
-                log(f'SIDECAR_WRITE failed: {e}')
-        else:
-            log(f'SAVED {dest.name} bytes={len(file_bytes)}')
-
-        return self._json(200, {
-            'ok': True, 'saved_as': dest.name,
-            'bytes': len(file_bytes), 'citekey': citekey or None,
-        })
+        with _INTAKE_LOCKS.locked(safe):
+            dest, reused = _choose_intake_dest(dest, file_bytes)
+            if citekey:
+                try:
+                    _atomic_write(
+                        dest.with_suffix(dest.suffix + '.citekey'),
+                        citekey.encode('utf-8'),
+                    )
+                except Exception as e:
+                    log(f'SIDECAR_WRITE failed: {e}')
+            if not reused:
+                try:
+                    _atomic_write(dest, file_bytes)
+                except Exception as e:
+                    log(f'ATOMIC_WRITE failed: {e}')
+                    return self._json(500, {'ok': False, 'error': 'write_failed',
+                                            'detail': str(e)})
+            log(f'SAVED {dest.name} bytes={len(file_bytes)} citekey={citekey or ""}')
+            return self._json(200, {
+                'ok': True, 'saved_as': dest.name,
+                'bytes': len(file_bytes), 'citekey': citekey or None,
+            })
 
     def log_message(self, fmt, *args):
         msg = fmt % args if args else fmt
